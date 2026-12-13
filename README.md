@@ -14,6 +14,9 @@ VisuHive unified MCP gateway, shared SDK contracts, two-phase atomic batch write
 visuhive-mcp/
 ├── package.json              # Exports "." (SDK/gateway) and "./github" (GitHub connector)
 ├── server.mjs                # Unified gateway entrypoint (createApp() + CLI startup + optional dynamic plugin loading)
+├── docs/
+│   ├── gemini-mcp-guide.md   # Step-by-step illustrated tutorial for connecting sessions (Google Gemini example)
+│   └── images/               # Redacted UI screenshots for the connection tutorial
 ├── src/
 │   ├── index.mjs             # Frozen public SDK exports
 │   ├── schema.mjs            # defineTool(), annotation normalization, Gemini-safe schema checks, runtime validation
@@ -47,6 +50,16 @@ All MCP endpoints accept `POST` with JSON-RPC 2.0 payloads (trailing `/` optiona
 - Unknown paths (including `/.well-known/oauth-protected-resource`) return `404 {"error":"not-found"}`.
 - Non-`POST` requests on known MCP routes return `405` with `Allow: POST`.
 - Access logs emit single-line JSON without raw tokens, query strings, request bodies, or tool arguments.
+
+---
+
+## Connecting AI Sessions (Google Gemini Tutorial)
+
+For a full step-by-step illustrated walkthrough on connecting an AI chat session to this gateway (using **Google Gemini** custom MCP connectors as an example), see **[docs/gemini-mcp-guide.md](./docs/gemini-mcp-guide.md)**:
+
+1. **Add Custom Connector**: Open Gemini **Customize → Connected Apps** (`关联应用`), click **`+ 自定义`**, and paste your `https://<gateway-host>/<token>` (or `/assistant/<token>` / `/studio/<token>`) endpoint URL.
+2. **Configure Tool Permissions**: Because all read tools emit `readOnlyHint: true, destructiveHint: false`, Gemini separates **Read-only (`只读`)** tools from **Write/Delete (`写入/删除`)** tools (`visuhive_batch_write`, issue creation, collab posting). Set **Read-only** to **Always allow (`始终允许`)** and keep **Write/Delete** on **Always ask (`始终询问`)**.
+3. **Mount in Chat with `@` + `Carbon` Model**: Start a chat in **Conversation (`对话`)** mode, select the **`Carbon`** model, and explicitly mention **`@Visuhive Mcp`** via the `@` menu so Gemini loads the connector tools for that session.
 
 ---
 
