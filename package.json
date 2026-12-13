@@ -1,0 +1,9 @@
+{
+  "name": "visuhive-mcp",
+  "version": "0.1.0",
+  "private": false,
+  "type": "module",
+  "engines": {
+    "node": ">=24"
+  }
+}
