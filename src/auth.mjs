@@ -185,12 +185,34 @@ export function createAccountResolver({
       throw new UpstreamError(`账号认证服务返回的 dataKey 长度无效（期望 32 字节，实际 ${rawKey.length} 字节）。`);
     }
 
+    const rawGroups = Array.isArray(payload?.groups)
+      ? payload.groups
+      : (Array.isArray(payload?.account?.groups) ? payload.account.groups : []);
+    const groups = rawGroups
+      .map((g) => (typeof g === 'string' ? g.trim() : ''))
+      .filter(Boolean);
+
+    const rawGh = payload?.github;
+    const github = rawGh && typeof rawGh === 'object' && typeof rawGh.token === 'string' && rawGh.token.trim()
+      ? {
+          kind: typeof rawGh.kind === 'string' && rawGh.kind ? rawGh.kind : 'pat',
+          login: typeof rawGh.login === 'string' ? rawGh.login : '',
+          token: rawGh.token.trim(),
+          allowedRepos: Array.isArray(rawGh.allowedRepos)
+            ? rawGh.allowedRepos.map((s) => String(s).trim()).filter(Boolean)
+            : [],
+        }
+      : null;
+
     const auth = {
       mode: 'account',
       account: {
         id: accountId,
         name: String(accountName),
+        groups,
       },
+      groups,
+      github,
       keyId: String(payload.keyId ?? ''),
       keyName: String(payload.keyName ?? ''),
       accessToken,

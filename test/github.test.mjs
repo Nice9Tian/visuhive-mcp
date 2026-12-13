@@ -541,3 +541,92 @@ test('github connector: empty allowedAccounts or missing pat hides all tools eve
     assert.equal(t.isVisible(ctx), false);
   }
 });
+
+test('github connector: per-account ctx.auth.github dynamically enables tools with user token and allowedRepos (PAT + OAuth installation listing)', async () => {
+  const seenAuthHeaders = [];
+  const fetchImpl = async (url, init = {}) => {
+    const u = new URL(url);
+    seenAuthHeaders.push({ path: u.pathname, auth: init.headers?.authorization });
+    if (u.pathname === '/user/installations') {
+      return new Response(JSON.stringify({ installations: [{ id: 501 }] }), { status: 200 });
+    }
+    if (u.pathname === '/user/installations/501/repositories') {
+      return new Response(
+        JSON.stringify({
+          repositories: [
+            { full_name: 'alice-dev/app-one', private: true, default_branch: 'main', updated_at: '2026-12-13T00:00:00Z' },
+            { full_name: 'other-org/blocked', private: false, default_branch: 'main', updated_at: '2026-12-12T00:00:00Z' },
+          ],
+        }),
+        { status: 200 },
+      );
+    }
+    return new Response(JSON.stringify({ message: 'Not Found' }), { status: 404 });
+  };
+
+  // Plugin created with NO static PAT — strictly driven by per-account ctx.auth.github
+  const plugin = createGithubPlugin({ fetchImpl });
+
+  const resolver = {
+    async resolve(token) {
+      if (token === 'mcpk_alice_connected_00001') {
+        return {
+          mode: 'account',
+          account: { id: 'acc_alice', name: 'alice', groups: [] },
+          github: {
+            kind: 'oauth',
+            login: 'alice-dev',
+            token: 'ghu_alice_oauth_token_123456',
+            allowedRepos: ['alice-dev/*'],
+          },
+          keyId: 'k1',
+          keyName: 'alice-key',
+          accessToken: 'at_1',
+          accessExpiresAt: Date.now() + 60_000,
+          dataKey: { keyId: 'dk1', key: Buffer.alloc(32, 1) },
+          reauth: async () => this.resolve(token),
+        };
+      }
+      if (token === 'mcpk_bob_disconnected_0002') {
+        return {
+          mode: 'account',
+          account: { id: 'acc_bob', name: 'bob', groups: [] },
+          github: null,
+          keyId: 'k2',
+          keyName: 'bob-key',
+          accessToken: 'at_2',
+          accessExpiresAt: Date.now() + 60_000,
+          dataKey: { keyId: 'dk2', key: Buffer.alloc(32, 2) },
+          reauth: async () => this.resolve(token),
+        };
+      }
+      throw new Error('unknown');
+    },
+  };
+
+  const gateway = createMcpGateway({ resolver, plugins: [plugin], log: () => {} });
+  const server = http.createServer(gateway);
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const baseUrl = `http://127.0.0.1:${server.address().port}`;
+
+  try {
+    // Bob (no GitHub connected) sees 0 github_* tools
+    const bobList = await rpcCall(baseUrl, 'mcpk_bob_disconnected_0002', 'tools/list');
+    assert.equal(bobList.result.tools.filter((t) => t.name.startsWith('github_')).length, 0);
+
+    // Alice (OAuth connected) sees all 10 github_* tools and uses her own ghu_ token + installation repos
+    const aliceList = await rpcCall(baseUrl, 'mcpk_alice_connected_00001', 'tools/list');
+    assert.equal(aliceList.result.tools.filter((t) => t.name.startsWith('github_')).length, 10);
+
+    const aliceRepos = await rpcCall(baseUrl, 'mcpk_alice_connected_00001', 'tools/call', {
+      name: 'github_list_repos',
+      arguments: {},
+    });
+    assert.equal(aliceRepos.result.isError, undefined);
+    assert.match(aliceRepos.result.content[0].text, /alice-dev\/app-one/);
+    assert.equal(aliceRepos.result.content[0].text.includes('other-org/blocked'), false);
+    assert.ok(seenAuthHeaders.every((h) => h.auth === 'Bearer ghu_alice_oauth_token_123456'));
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+});

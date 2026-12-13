@@ -128,26 +128,31 @@ export async function createApp({
   if (Array.isArray(plugins)) {
     assembledPlugins.push(...plugins);
   } else {
-    // Optional GitHub connector (strictly disabled if GITHUB_ALLOWED_ACCOUNTS is empty).
+    // GitHub connector: supports per-account GitHub credentials resolved via accountResolver
+    // (`ctx.auth.github`), plus optional static GITHUB_PAT_FILE + GITHUB_ALLOWED_ACCOUNTS fallback.
+    let staticPat = '';
+    let allowedAccounts = [];
     if (env.GITHUB_PAT_FILE) {
-      const allowedAccounts = parseCsv(env.GITHUB_ALLOWED_ACCOUNTS);
+      allowedAccounts = parseCsv(env.GITHUB_ALLOWED_ACCOUNTS);
       if (allowedAccounts.length === 0) {
         warn(
-          '[visuhive-mcp] GITHUB_PAT_FILE is configured but GITHUB_ALLOWED_ACCOUNTS is empty; refusing to enable GitHub connector.',
+          '[visuhive-mcp] GITHUB_PAT_FILE is configured but GITHUB_ALLOWED_ACCOUNTS is empty; ignoring static PAT file.',
         );
       } else {
-        const pat = readSecretFile(env.GITHUB_PAT_FILE, { label: 'GITHUB_PAT_FILE' });
-        const allowedRepos = parseCsv(env.GITHUB_ALLOWED_REPOS);
-        assembledPlugins.push(
-          createGithubPlugin({
-            pat,
-            allowedAccounts,
-            allowedRepos,
-            apiBase: env.GITHUB_API_BASE || undefined,
-            fetchImpl,
-          }),
-        );
+        staticPat = readSecretFile(env.GITHUB_PAT_FILE, { label: 'GITHUB_PAT_FILE' });
       }
+    }
+    const allowedRepos = parseCsv(env.GITHUB_ALLOWED_REPOS);
+    if (staticPat || env.MCP_INTERNAL_SECRET_FILE) {
+      assembledPlugins.push(
+        createGithubPlugin({
+          pat: staticPat || undefined,
+          allowedAccounts,
+          allowedRepos,
+          apiBase: env.GITHUB_API_BASE || undefined,
+          fetchImpl,
+        }),
+      );
     }
 
     if (loadDynamicPlugins) {

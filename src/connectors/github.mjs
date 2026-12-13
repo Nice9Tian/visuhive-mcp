@@ -145,27 +145,74 @@ export function createGithubPlugin({
   const effectiveMaxReadBytes = Math.min(Math.max(1024, maxReadBytes), DEFAULT_MAX_BYTES);
   const effectiveMaxPatchBytes = Math.min(Math.max(1024, maxPatchBytes), DEFAULT_MAX_BYTES);
 
-  function isVisible(ctx) {
-    if (!normalizedPat) return false;
-    if (allowedAccountSet.size === 0) return false;
+  function resolveGithubAuth(ctx) {
+    const dyn = ctx?.auth?.github;
+    const dynToken = typeof dyn?.token === 'string' ? dyn.token.trim() : '';
+    if (dynToken) {
+      let dynPatterns = [];
+      try {
+        dynPatterns = compileRepoPatterns(dyn?.allowedRepos);
+      } catch {
+        dynPatterns = [];
+      }
+      return {
+        kind: typeof dyn?.kind === 'string' ? dyn.kind : (dynToken.startsWith('ghu_') ? 'oauth' : 'pat'),
+        token: dynToken,
+        userPatterns: dynPatterns,
+      };
+    }
+    if (!normalizedPat || allowedAccountSet.size === 0) return null;
     const accountId = ctx?.auth?.account?.id ?? ctx?.account?.id;
-    return typeof accountId === 'string' && allowedAccountSet.has(accountId);
+    if (typeof accountId === 'string' && allowedAccountSet.has(accountId)) {
+      return {
+        kind: normalizedPat.startsWith('ghu_') ? 'oauth' : 'pat',
+        token: normalizedPat,
+        userPatterns: [],
+      };
+    }
+    return null;
   }
 
-  function assertRepoAllowed(owner, repo) {
+  function isVisible(ctx) {
+    return Boolean(resolveGithubAuth(ctx));
+  }
+
+  function isRepoAllowed(fullName, cred) {
+    if (!matchesRepoPatterns(repoPatterns, fullName)) return false;
+    if (cred?.userPatterns?.length > 0 && !matchesRepoPatterns(cred.userPatterns, fullName)) return false;
+    return true;
+  }
+
+  function isOwnerAllowed(owner, cred) {
+    if (!matchesOwnerPatterns(repoPatterns, owner)) return false;
+    if (cred?.userPatterns?.length > 0 && !matchesOwnerPatterns(cred.userPatterns, owner)) return false;
+    return true;
+  }
+
+  function activePatterns(cred) {
+    return cred?.userPatterns?.length > 0 ? cred.userPatterns : repoPatterns;
+  }
+
+  function assertRepoAllowed(owner, repo, ctx) {
+    const cred = resolveGithubAuth(ctx);
+    if (!cred) {
+      throw new ToolError('当前账号尚未连接 GitHub。请先在账号设置页连接 GitHub。', { code: 'GITHUB_NOT_CONFIGURED' });
+    }
     assertSafeSegment(owner, 'owner');
     assertSafeSegment(repo, 'repo');
-    if (repoPatterns.length > 0 && !matchesRepoPatterns(repoPatterns, `${owner}/${repo}`)) {
+    if (!isRepoAllowed(`${owner}/${repo}`, cred)) {
       throw new ToolError('该仓库不在允许访问的白名单内。', {
         code: 'GITHUB_REPO_FORBIDDEN',
         details: { repo: `${owner}/${repo}` },
       });
     }
+    return cred;
   }
 
-  async function githubRequest(pathname, { method = 'GET', query, body, accept } = {}) {
-    if (!normalizedPat) {
-      throw new ToolError('GitHub 连接器未配置有效的 PAT。', { code: 'GITHUB_NOT_CONFIGURED' });
+  async function githubRequest(pathname, { method = 'GET', query, body, accept, ctx } = {}) {
+    const cred = resolveGithubAuth(ctx);
+    if (!cred?.token) {
+      throw new ToolError('当前账号尚未连接 GitHub。请先在账号设置页连接 GitHub。', { code: 'GITHUB_NOT_CONFIGURED' });
     }
 
     const url = new URL(`${baseUrl}${pathname.startsWith('/') ? pathname : `/${pathname}`}`);
@@ -178,7 +225,7 @@ export function createGithubPlugin({
     }
 
     const headers = {
-      authorization: `Bearer ${normalizedPat}`,
+      authorization: `Bearer ${cred.token}`,
       accept: accept || 'application/vnd.github+json',
       'x-github-api-version': '2022-11-28',
       'user-agent': 'visuhive-mcp/0.1.0',
@@ -287,35 +334,86 @@ export function createGithubPlugin({
         },
       },
     },
-    async handler(args) {
+    async handler(args, ctx) {
+      const cred = resolveGithubAuth(ctx);
+      if (!cred) {
+        throw new ToolError('当前账号尚未连接 GitHub。', { code: 'GITHUB_NOT_CONFIGURED' });
+      }
       const visibility = args.visibility ?? 'all';
       const sort = args.sort ?? 'updated';
       const limit = args.limit ?? 30;
       const needle = typeof args.query === 'string' ? args.query.trim().toLowerCase() : '';
 
       const collected = [];
-      const maxPages = 5;
-      for (let page = 1; page <= maxPages && collected.length < limit; page += 1) {
-        const pageItems = await githubRequest('/user/repos', {
-          query: {
-            visibility,
-            sort,
-            per_page: 100,
-            page,
-          },
-        });
-        if (!Array.isArray(pageItems) || pageItems.length === 0) break;
+      let usedInstallationList = false;
 
-        for (const repo of pageItems) {
-          if (!matchesRepoPatterns(repoPatterns, repo.full_name)) continue;
-          if (needle) {
-            const hay = `${repo.full_name ?? ''} ${repo.description ?? ''}`.toLowerCase();
-            if (!hay.includes(needle)) continue;
+      if (cred.kind === 'oauth' || cred.token.startsWith('ghu_')) {
+        try {
+          const instRes = await githubRequest('/user/installations', { query: { per_page: 50 }, ctx });
+          const installations = Array.isArray(instRes?.installations) ? instRes.installations : [];
+          if (installations.length > 0) {
+            usedInstallationList = true;
+            const allInstRepos = [];
+            const seenNames = new Set();
+            for (const inst of installations) {
+              if (!inst?.id) continue;
+              const repoRes = await githubRequest(`/user/installations/${encodeURIComponent(String(inst.id))}/repositories`, {
+                query: { per_page: 100 },
+                ctx,
+              });
+              for (const r of Array.isArray(repoRes?.repositories) ? repoRes.repositories : []) {
+                if (!r?.full_name || seenNames.has(r.full_name)) continue;
+                seenNames.add(r.full_name);
+                allInstRepos.push(r);
+              }
+            }
+            allInstRepos.sort((a, b) => {
+              if (sort === 'full_name') return String(a.full_name).localeCompare(String(b.full_name));
+              const key = sort === 'pushed' ? 'pushed_at' : 'updated_at';
+              return String(b[key] ?? b.updated_at ?? '').localeCompare(String(a[key] ?? a.updated_at ?? ''));
+            });
+            for (const repo of allInstRepos) {
+              if (visibility === 'public' && repo.private) continue;
+              if (visibility === 'private' && !repo.private) continue;
+              if (!isRepoAllowed(repo.full_name, cred)) continue;
+              if (needle) {
+                const hay = `${repo.full_name ?? ''} ${repo.description ?? ''}`.toLowerCase();
+                if (!hay.includes(needle)) continue;
+              }
+              collected.push(repo);
+              if (collected.length >= limit) break;
+            }
           }
-          collected.push(repo);
-          if (collected.length >= limit) break;
+        } catch {
+          usedInstallationList = false;
         }
-        if (pageItems.length < 100) break;
+      }
+
+      if (!usedInstallationList) {
+        const maxPages = 5;
+        for (let page = 1; page <= maxPages && collected.length < limit; page += 1) {
+          const pageItems = await githubRequest('/user/repos', {
+            query: {
+              visibility,
+              sort,
+              per_page: 100,
+              page,
+            },
+            ctx,
+          });
+          if (!Array.isArray(pageItems) || pageItems.length === 0) break;
+
+          for (const repo of pageItems) {
+            if (!isRepoAllowed(repo.full_name, cred)) continue;
+            if (needle) {
+              const hay = `${repo.full_name ?? ''} ${repo.description ?? ''}`.toLowerCase();
+              if (!hay.includes(needle)) continue;
+            }
+            collected.push(repo);
+            if (collected.length >= limit) break;
+          }
+          if (pageItems.length < 100) break;
+        }
       }
 
       if (collected.length === 0) {
@@ -359,21 +457,22 @@ export function createGithubPlugin({
         },
       },
     },
-    async handler(args) {
-      assertRepoAllowed(args.owner, args.repo);
+    async handler(args, ctx) {
+      assertRepoAllowed(args.owner, args.repo, ctx);
       const maxEntries = args.max_entries ?? 300;
       let ref = typeof args.ref === 'string' && args.ref.trim() ? args.ref.trim() : '';
 
       if (!ref) {
         const repoMeta = await githubRequest(
           `/repos/${encodeURIComponent(args.owner)}/${encodeURIComponent(args.repo)}`,
+          { ctx },
         );
         ref = repoMeta?.default_branch || 'main';
       }
 
       const treeData = await githubRequest(
         `/repos/${encodeURIComponent(args.owner)}/${encodeURIComponent(args.repo)}/git/trees/${encodeURIComponent(ref)}`,
-        { query: { recursive: 1 } },
+        { query: { recursive: 1 }, ctx },
       );
 
       const prefix = typeof args.path === 'string'
@@ -431,8 +530,8 @@ export function createGithubPlugin({
         end_line: { type: 'integer', minimum: 1, description: '结束行号（1-based，默认到末尾）' },
       },
     },
-    async handler(args) {
-      assertRepoAllowed(args.owner, args.repo);
+    async handler(args, ctx) {
+      assertRepoAllowed(args.owner, args.repo, ctx);
       const { cleaned, encoded } = encodeRepoPath(args.path);
       const startLine = args.start_line ?? 1;
       const requestedEndLine = args.end_line;
@@ -445,7 +544,7 @@ export function createGithubPlugin({
 
       const data = await githubRequest(
         `/repos/${encodeURIComponent(args.owner)}/${encodeURIComponent(args.repo)}/contents/${encoded}`,
-        { query: args.ref ? { ref: args.ref } : undefined },
+        { query: args.ref ? { ref: args.ref } : undefined, ctx },
       );
 
       if (Array.isArray(data) || data?.type === 'dir') {
@@ -582,7 +681,11 @@ export function createGithubPlugin({
         },
       },
     },
-    async handler(args) {
+    async handler(args, ctx) {
+      const cred = resolveGithubAuth(ctx);
+      if (!cred) {
+        throw new ToolError('当前账号尚未连接 GitHub。', { code: 'GITHUB_NOT_CONFIGURED' });
+      }
       const baseQuery = args.query.trim();
       if (!baseQuery) {
         throw new ToolError('搜索关键词 query 不能为空。', { code: 'GITHUB_INVALID_QUERY' });
@@ -591,21 +694,22 @@ export function createGithubPlugin({
         throw new ToolError('指定 repo 时必须同时提供 owner。', { code: 'GITHUB_INVALID_PARAM' });
       }
 
+      const effPatterns = activePatterns(cred);
       const qualifiers = [baseQuery];
       if (args.owner && args.repo) {
-        assertRepoAllowed(args.owner, args.repo);
+        assertRepoAllowed(args.owner, args.repo, ctx);
         qualifiers.push(`repo:${args.owner}/${args.repo}`);
       } else if (args.owner) {
         assertSafeSegment(args.owner, 'owner');
-        if (!matchesOwnerPatterns(repoPatterns, args.owner)) {
+        if (!isOwnerAllowed(args.owner, cred)) {
           throw new ToolError('该仓库不在允许访问的白名单内。', {
             code: 'GITHUB_REPO_FORBIDDEN',
             details: { owner: args.owner },
           });
         }
         qualifiers.push(`user:${args.owner}`);
-      } else if (repoPatterns.length > 0 && repoPatterns.length <= 5) {
-        for (const p of repoPatterns) {
+      } else if (effPatterns.length > 0 && effPatterns.length <= 5) {
+        for (const p of effPatterns) {
           if (p.owner !== '*' && p.repo === '*') {
             qualifiers.push(`user:${p.owner}`);
           } else if (p.owner !== '*' && p.repo !== '*') {
@@ -622,14 +726,15 @@ export function createGithubPlugin({
       const data = await githubRequest('/search/code', {
         query: {
           q: qualifiers.join(' '),
-          per_page: Math.min(30, repoPatterns.length > 0 ? Math.max(limit * 2, 20) : limit),
+          per_page: Math.min(30, effPatterns.length > 0 ? Math.max(limit * 2, 20) : limit),
         },
         accept: 'application/vnd.github.text-match+json',
+        ctx,
       });
 
       const rawItems = Array.isArray(data?.items) ? data.items : [];
       const items = rawItems
-        .filter((item) => matchesRepoPatterns(repoPatterns, item?.repository?.full_name))
+        .filter((item) => isRepoAllowed(item?.repository?.full_name, cred))
         .slice(0, limit);
 
       if (items.length === 0) {
@@ -680,8 +785,8 @@ export function createGithubPlugin({
         },
       },
     },
-    async handler(args) {
-      assertRepoAllowed(args.owner, args.repo);
+    async handler(args, ctx) {
+      assertRepoAllowed(args.owner, args.repo, ctx);
       const limit = args.limit ?? 15;
       const commits = await githubRequest(
         `/repos/${encodeURIComponent(args.owner)}/${encodeURIComponent(args.repo)}/commits`,
@@ -691,6 +796,7 @@ export function createGithubPlugin({
             path: args.path,
             per_page: limit,
           },
+          ctx,
         },
       );
 
@@ -736,11 +842,12 @@ export function createGithubPlugin({
         },
       },
     },
-    async handler(args) {
-      assertRepoAllowed(args.owner, args.repo);
+    async handler(args, ctx) {
+      assertRepoAllowed(args.owner, args.repo, ctx);
       const patchBudget = Math.min(args.max_patch_bytes ?? effectiveMaxPatchBytes, effectiveMaxPatchBytes);
       const commit = await githubRequest(
         `/repos/${encodeURIComponent(args.owner)}/${encodeURIComponent(args.repo)}/commits/${encodeURIComponent(args.ref)}`,
+        { ctx },
       );
 
       const allFiles = Array.isArray(commit?.files) ? commit.files : [];
@@ -832,8 +939,8 @@ export function createGithubPlugin({
         },
       },
     },
-    async handler(args) {
-      assertRepoAllowed(args.owner, args.repo);
+    async handler(args, ctx) {
+      assertRepoAllowed(args.owner, args.repo, ctx);
       const state = args.state ?? 'open';
       const includePrs = args.include_prs === true;
       const limit = args.limit ?? 20;
@@ -846,6 +953,7 @@ export function createGithubPlugin({
             labels: args.labels,
             per_page: includePrs ? limit : Math.min(100, Math.max(limit * 2, 30)),
           },
+          ctx,
         },
       );
 
@@ -889,11 +997,12 @@ export function createGithubPlugin({
         include_comments: { type: 'boolean', description: '是否附带最近评论，默认 true' },
       },
     },
-    async handler(args) {
-      assertRepoAllowed(args.owner, args.repo);
+    async handler(args, ctx) {
+      assertRepoAllowed(args.owner, args.repo, ctx);
       const num = args.issue_number;
       const issue = await githubRequest(
         `/repos/${encodeURIComponent(args.owner)}/${encodeURIComponent(args.repo)}/issues/${num}`,
+        { ctx },
       );
 
       const includeComments = args.include_comments !== false;
@@ -901,7 +1010,7 @@ export function createGithubPlugin({
       if (includeComments && issue?.comments !== 0) {
         const resComments = await githubRequest(
           `/repos/${encodeURIComponent(args.owner)}/${encodeURIComponent(args.repo)}/issues/${num}/comments`,
-          { query: { per_page: 30 } },
+          { query: { per_page: 30 }, ctx },
         );
         if (Array.isArray(resComments)) {
           comments = resComments;
@@ -964,15 +1073,15 @@ export function createGithubPlugin({
         },
       },
     },
-    async handler(args) {
-      assertRepoAllowed(args.owner, args.repo);
+    async handler(args, ctx) {
+      assertRepoAllowed(args.owner, args.repo, ctx);
       const payload = { title: args.title };
       if (args.body !== undefined) payload.body = args.body;
       if (args.labels !== undefined) payload.labels = args.labels;
 
       const created = await githubRequest(
         `/repos/${encodeURIComponent(args.owner)}/${encodeURIComponent(args.repo)}/issues`,
-        { method: 'POST', body: payload },
+        { method: 'POST', body: payload, ctx },
       );
 
       return `已创建 Issue #${created?.number}: ${created?.title ?? args.title}\nURL: ${created?.html_url ?? ''}`;
@@ -1015,8 +1124,8 @@ export function createGithubPlugin({
         comment: { type: 'string', description: '同时追加的评论正文（可选）' },
       },
     },
-    async handler(args) {
-      assertRepoAllowed(args.owner, args.repo);
+    async handler(args, ctx) {
+      assertRepoAllowed(args.owner, args.repo, ctx);
       const num = args.issue_number;
 
       const patchPayload = {};
@@ -1040,7 +1149,7 @@ export function createGithubPlugin({
       if (hasPatch) {
         updatedIssue = await githubRequest(
           `/repos/${encodeURIComponent(args.owner)}/${encodeURIComponent(args.repo)}/issues/${num}`,
-          { method: 'PATCH', body: patchPayload },
+          { method: 'PATCH', body: patchPayload, ctx },
         );
         actions.push(`已更新字段 (${Object.keys(patchPayload).join(', ')})，当前状态：${updatedIssue?.state ?? args.state ?? 'unknown'}`);
       }
@@ -1049,7 +1158,7 @@ export function createGithubPlugin({
       if (hasComment) {
         postedComment = await githubRequest(
           `/repos/${encodeURIComponent(args.owner)}/${encodeURIComponent(args.repo)}/issues/${num}/comments`,
-          { method: 'POST', body: { body: args.comment } },
+          { method: 'POST', body: { body: args.comment }, ctx },
         );
         actions.push(`已追加评论${postedComment?.html_url ? ` (${postedComment.html_url})` : ''}`);
       }
