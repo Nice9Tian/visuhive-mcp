@@ -1,0 +1,255 @@
+import fs from 'node:fs';
+import http from 'node:http';
+import path from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+
+import {
+  createAccountResolver,
+  createCompositeResolver,
+  createGithubPlugin,
+  createMcpGateway,
+  createStaticTokenResolver,
+  readSecretFile,
+} from './src/index.mjs';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
+function parsePositiveInt(raw, fallback, label) {
+  if (raw === undefined || raw === null || raw === '') return fallback;
+  const parsed = Number.parseInt(String(raw), 10);
+  if (!Number.isInteger(parsed) || parsed < 1) {
+    throw new Error(`Invalid ${label}: expected a positive integer.`);
+  }
+  return parsed;
+}
+
+function parseCsv(raw) {
+  if (typeof raw !== 'string' || !raw.trim()) return [];
+  return raw
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
+}
+
+async function loadOptionalPlugin({ modulePath, exportName, env, warn }) {
+  const resolved = path.isAbsolute(modulePath)
+    ? modulePath
+    : path.resolve(__dirname, modulePath);
+
+  if (!fs.existsSync(resolved)) {
+    return null;
+  }
+
+  const mod = await import(pathToFileURL(resolved).href);
+  const factory = mod[exportName];
+  if (typeof factory !== 'function') {
+    warn(`Plugin module "${resolved}" does not export function "${exportName}"; skipping.`);
+    return null;
+  }
+
+  const descriptor = await factory(env);
+  if (!descriptor) {
+    return null;
+  }
+  return descriptor;
+}
+
+/**
+ * Builds the configured VisuHive MCP gateway and HTTP server.
+ * Supports dependency injection (`resolver`, `plugins`, `fetchImpl`, `env`, `log`, `warn`)
+ * for integration tests as well as direct CLI startup.
+ */
+export async function createApp({
+  env = process.env,
+  resolver,
+  plugins,
+  extraPlugins = [],
+  includeBaseTools = true,
+  loadDynamicPlugins = true,
+  fetchImpl = fetch,
+  rateLimiter,
+  rateLimitPerMin,
+  maxBodyBytes,
+  serverInfo,
+  log,
+  warn = (msg) => console.warn(msg),
+  now = Date.now,
+} = {}) {
+  const host = env.MCP_HOST || '127.0.0.1';
+  const port = parsePositiveInt(env.MCP_PORT, 8862, 'MCP_PORT');
+  const effectiveRateLimit = rateLimitPerMin ?? parsePositiveInt(
+    env.MCP_RATE_LIMIT_PER_MIN,
+    120,
+    'MCP_RATE_LIMIT_PER_MIN',
+  );
+
+  // 1. Resolve authentication strategy (account service and/or local static token).
+  let effectiveResolver = resolver ?? null;
+  if (!effectiveResolver) {
+    let accountResolver = null;
+    let staticResolver = null;
+
+    if (env.MCP_INTERNAL_SECRET_FILE) {
+      const internalSecret = readSecretFile(env.MCP_INTERNAL_SECRET_FILE, {
+        label: 'MCP_INTERNAL_SECRET_FILE',
+      });
+      const accountOrigin = env.ACCOUNT_ORIGIN || 'http://127.0.0.1:8790';
+      accountResolver = createAccountResolver({
+        accountOrigin,
+        internalSecret,
+        fetchImpl,
+        now,
+      });
+    }
+
+    if (env.MCP_STATIC_TOKEN_FILE) {
+      const staticToken = readSecretFile(env.MCP_STATIC_TOKEN_FILE, {
+        label: 'MCP_STATIC_TOKEN_FILE',
+      });
+      staticResolver = createStaticTokenResolver({
+        staticToken,
+        accountId: env.MCP_STATIC_ACCOUNT_ID || 'local_static',
+        accountName: env.MCP_STATIC_ACCOUNT_NAME || 'Local Static Token',
+      });
+    }
+
+    if (!accountResolver && !staticResolver) {
+      throw new Error(
+        'No authentication backend configured: set MCP_INTERNAL_SECRET_FILE and/or MCP_STATIC_TOKEN_FILE (or pass a resolver to createApp).',
+      );
+    }
+
+    effectiveResolver = createCompositeResolver({ accountResolver, staticResolver });
+  }
+
+  // 2. Assemble plugins (explicit override or dynamic env-driven loading).
+  const assembledPlugins = [];
+  if (Array.isArray(plugins)) {
+    assembledPlugins.push(...plugins);
+  } else {
+    // Optional GitHub connector (strictly disabled if GITHUB_ALLOWED_ACCOUNTS is empty).
+    if (env.GITHUB_PAT_FILE) {
+      const allowedAccounts = parseCsv(env.GITHUB_ALLOWED_ACCOUNTS);
+      if (allowedAccounts.length === 0) {
+        warn(
+          '[visuhive-mcp] GITHUB_PAT_FILE is configured but GITHUB_ALLOWED_ACCOUNTS is empty; refusing to enable GitHub connector.',
+        );
+      } else {
+        const pat = readSecretFile(env.GITHUB_PAT_FILE, { label: 'GITHUB_PAT_FILE' });
+        const allowedRepos = parseCsv(env.GITHUB_ALLOWED_REPOS);
+        assembledPlugins.push(
+          createGithubPlugin({
+            pat,
+            allowedAccounts,
+            allowedRepos,
+            apiBase: env.GITHUB_API_BASE || undefined,
+            fetchImpl,
+          }),
+        );
+      }
+    }
+
+    if (loadDynamicPlugins) {
+      const assistantModule = env.ASSISTANT_PLUGIN_MODULE || './plugins/assistant/index.mjs';
+      const assistantPlugin = await loadOptionalPlugin({
+        modulePath: assistantModule,
+        exportName: 'createAssistantPlugin',
+        env,
+        warn,
+      });
+      if (assistantPlugin) {
+        assembledPlugins.push(assistantPlugin);
+      }
+
+      const studioModule = env.STUDIO_PLUGIN_MODULE || './plugins/studio/index.mjs';
+      const studioPlugin = await loadOptionalPlugin({
+        modulePath: studioModule,
+        exportName: 'createStudioPlugin',
+        env,
+        warn,
+      });
+      if (studioPlugin) {
+        assembledPlugins.push(studioPlugin);
+      }
+    }
+  }
+
+  if (Array.isArray(extraPlugins) && extraPlugins.length > 0) {
+    assembledPlugins.push(...extraPlugins);
+  }
+
+  const gateway = createMcpGateway({
+    resolver: effectiveResolver,
+    plugins: assembledPlugins,
+    includeBaseTools,
+    rateLimiter,
+    rateLimitPerMin: effectiveRateLimit,
+    maxBodyBytes,
+    serverInfo,
+    log,
+    now,
+  });
+
+  const server = http.createServer(gateway);
+
+  async function start({ host: listenHost = host, port: listenPort = port } = {}) {
+    await new Promise((resolve, reject) => {
+      server.once('error', reject);
+      server.listen(listenPort, listenHost, () => {
+        server.off('error', reject);
+        resolve();
+      });
+    });
+    const addr = server.address();
+    const actualHost = typeof addr === 'object' && addr ? addr.address : listenHost;
+    const actualPort = typeof addr === 'object' && addr ? addr.port : listenPort;
+    return {
+      host: actualHost,
+      port: actualPort,
+      url: `http://${actualHost}:${actualPort}`,
+    };
+  }
+
+  async function close() {
+    if (!server.listening) return;
+    await new Promise((resolve, reject) => {
+      server.close((err) => (err ? reject(err) : resolve()));
+    });
+  }
+
+  return {
+    gateway,
+    server,
+    resolver: effectiveResolver,
+    plugins: assembledPlugins,
+    start,
+    close,
+  };
+}
+
+const isDirectExecution = process.argv[1] && path.resolve(process.argv[1]) === __filename;
+if (isDirectExecution) {
+  const app = await createApp();
+  const info = await app.start();
+  console.log(
+    JSON.stringify({
+      t: new Date().toISOString(),
+      event: 'listening',
+      host: info.host,
+      port: info.port,
+      plugins: app.plugins.map((p) => p.namespace),
+    }),
+  );
+
+  const shutdown = async (signal) => {
+    console.log(JSON.stringify({ t: new Date().toISOString(), event: 'shutdown', signal }));
+    try {
+      await app.close();
+    } finally {
+      process.exit(0);
+    }
+  };
+  process.on('SIGINT', () => void shutdown('SIGINT'));
+  process.on('SIGTERM', () => void shutdown('SIGTERM'));
+}

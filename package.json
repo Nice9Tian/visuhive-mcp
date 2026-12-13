@@ -5,5 +5,13 @@
   "type": "module",
   "engines": {
     "node": ">=24"
+  },
+  "exports": {
+    ".": "./src/index.mjs",
+    "./github": "./src/connectors/github.mjs"
+  },
+  "scripts": {
+    "start": "node server.mjs",
+    "test": "node --test test/*.test.mjs"
   }
 }
