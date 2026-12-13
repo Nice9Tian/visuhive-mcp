@@ -1,8 +1,14 @@
 import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
 import http from 'node:http';
 import test from 'node:test';
 
-import { createGithubPlugin, createMcpGateway } from '../src/index.mjs';
+import {
+  ToolError,
+  checkGithubAppPermissions,
+  createGithubPlugin,
+  createMcpGateway,
+} from '../src/index.mjs';
 
 const OWNER_TOKEN = 'mcpk_owner_token_1234567890abcdef';
 const OTHER_TOKEN = 'mcpk_other_token_1234567890abcdef';
@@ -628,5 +634,318 @@ test('github connector: per-account ctx.auth.github dynamically enables tools wi
     assert.ok(seenAuthHeaders.every((h) => h.auth === 'Bearer ghu_alice_oauth_token_123456'));
   } finally {
     await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+test('github connector: checkGithubAppPermissions signs RS256 JWT and verifies permissions across all scenarios', async () => {
+  const { publicKey, privateKey } = crypto.generateKeyPairSync('rsa', { modulusLength: 2048 });
+  const privateKeyPem = privateKey.export({ type: 'pkcs1', format: 'pem' });
+  const fixedNowMs = 1_765_680_000_000;
+  const fixedNowSec = Math.floor(fixedNowMs / 1000);
+  const issuer = 'Iv23liTestClientId';
+
+  function verifyJwtFromHeaders(headers) {
+    assert.equal(headers.accept, 'application/vnd.github+json');
+    assert.equal(headers['x-github-api-version'], '2022-11-28');
+    assert.equal(headers['user-agent'], 'visuhive-mcp/0.1.0');
+    assert.ok(typeof headers.authorization === 'string' && headers.authorization.startsWith('Bearer '));
+
+    const jwt = headers.authorization.slice('Bearer '.length);
+    const parts = jwt.split('.');
+    assert.equal(parts.length, 3, 'JWT must have 3 dot-separated segments');
+    const [headerB64, payloadB64, sigB64] = parts;
+
+    const verified = crypto.verify(
+      'RSA-SHA256',
+      Buffer.from(`${headerB64}.${payloadB64}`, 'utf8'),
+      publicKey,
+      Buffer.from(sigB64, 'base64url'),
+    );
+    assert.equal(verified, true, 'JWT RS256 signature must verify against public key');
+
+    const header = JSON.parse(Buffer.from(headerB64, 'base64url').toString('utf8'));
+    const payload = JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf8'));
+    assert.deepEqual(header, { alg: 'RS256', typ: 'JWT' });
+    assert.equal(payload.iss, issuer);
+    assert.equal(payload.iat, fixedNowSec - 30);
+    assert.equal(payload.exp, fixedNowSec + 120);
+  }
+
+  // Scenario 1: All required permissions present (contents: read, issues: write)
+  {
+    const warnings = [];
+    const logs = [];
+    const result = await checkGithubAppPermissions({
+      appIssuer: issuer,
+      privateKeyPem,
+      now: () => fixedNowMs,
+      warn: (msg) => warnings.push(msg),
+      log: (entry) => logs.push(entry),
+      fetchImpl: async (url, init) => {
+        assert.equal(url, 'https://api.github.com/app');
+        assert.equal(init.method, 'GET');
+        verifyJwtFromHeaders(init.headers);
+        return new Response(
+          JSON.stringify({
+            id: 987654,
+            slug: 'visuhive-mcp',
+            permissions: {
+              metadata: 'read',
+              contents: 'read',
+              issues: 'write',
+            },
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      },
+    });
+
+    assert.equal(result.ok, true);
+    assert.equal(result.appSlug, 'visuhive-mcp');
+    assert.equal(result.appId, 987654);
+    assert.deepEqual(result.missing, []);
+    assert.equal(warnings.length, 0);
+    assert.equal(logs.length, 1);
+    assert.equal(logs[0].event, 'github_app_permission_ok');
+    assert.equal(logs[0].appSlug, 'visuhive-mcp');
+    assert.equal(logs[0].appId, 987654);
+  }
+
+  // Scenario 2: Reproduces production incident (missing contents & issues)
+  {
+    const warnings = [];
+    const result = await checkGithubAppPermissions({
+      appIssuer: issuer,
+      privateKeyPem,
+      now: () => fixedNowMs,
+      warn: (msg) => warnings.push(msg),
+      fetchImpl: async (url, init) => {
+        assert.equal(url, 'https://api.github.com/app');
+        verifyJwtFromHeaders(init.headers);
+        return new Response(
+          JSON.stringify({
+            id: 987654,
+            slug: 'visuhive-mcp',
+            permissions: {
+              metadata: 'read',
+              statuses: 'read',
+              repository_projects: 'read',
+              installation_repositories: 'write',
+            },
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      },
+    });
+
+    assert.equal(result.ok, false);
+    assert.equal(result.reason, 'missing_permissions');
+    assert.equal(result.appSlug, 'visuhive-mcp');
+    assert.deepEqual(result.missing, ['contents:read', 'issues:write']);
+    assert.equal(warnings.length, 1);
+    const parsedWarn = JSON.parse(warnings[0]);
+    assert.equal(parsedWarn.level, 'warn');
+    assert.equal(parsedWarn.event, 'github_app_permission_warning');
+    assert.equal(parsedWarn.appSlug, 'visuhive-mcp');
+    assert.deepEqual(parsedWarn.missing, ['contents:read', 'issues:write']);
+  }
+
+  // Scenario 3a: issues is read-only (missing write permission)
+  {
+    const warnings = [];
+    const result = await checkGithubAppPermissions({
+      appIssuer: issuer,
+      privateKeyPem,
+      now: () => fixedNowMs,
+      warn: (msg) => warnings.push(msg),
+      fetchImpl: async (_url, init) => {
+        verifyJwtFromHeaders(init.headers);
+        return new Response(
+          JSON.stringify({
+            id: 987654,
+            slug: 'visuhive-mcp',
+            permissions: {
+              metadata: 'read',
+              contents: 'write',
+              issues: 'read',
+            },
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      },
+    });
+
+    assert.equal(result.ok, false);
+    assert.equal(result.reason, 'missing_permissions');
+    assert.deepEqual(result.missing, ['issues:write']);
+    assert.equal(warnings.length, 1);
+    assert.equal(JSON.parse(warnings[0]).event, 'github_app_permission_warning');
+  }
+
+  // Scenario 3b: GitHub API 500 -> graceful degradation without throwing
+  {
+    const warnings = [];
+    const result = await checkGithubAppPermissions({
+      appIssuer: issuer,
+      privateKeyPem,
+      now: () => fixedNowMs,
+      warn: (msg) => warnings.push(msg),
+      fetchImpl: async () => new Response(JSON.stringify({ message: 'Internal Server Error' }), { status: 500 }),
+    });
+
+    assert.equal(result.ok, false);
+    assert.equal(result.reason, 'request_failed');
+    assert.equal(result.status, 500);
+    assert.equal(warnings.length, 1);
+    const parsed = JSON.parse(warnings[0]);
+    assert.equal(parsed.event, 'github_app_check_failed');
+    assert.equal(parsed.status, 500);
+    assert.equal(warnings[0].includes('PRIVATE KEY'), false);
+  }
+
+  // Scenario 3c: Network exception & malformed PEM -> graceful degradation without leaking key
+  {
+    const warnings = [];
+    const netResult = await checkGithubAppPermissions({
+      appIssuer: issuer,
+      privateKeyPem,
+      now: () => fixedNowMs,
+      warn: (msg) => warnings.push(msg),
+      fetchImpl: async () => {
+        throw new Error('connect ETIMEDOUT');
+      },
+    });
+    assert.equal(netResult.ok, false);
+    assert.equal(netResult.reason, 'request_failed');
+    assert.equal(warnings.length, 1);
+    assert.equal(JSON.parse(warnings[0]).event, 'github_app_check_failed');
+
+    const pemWarnings = [];
+    const badPem = '-----BEGIN RSA PRIVATE KEY-----\nnot-a-valid-key\n-----END RSA PRIVATE KEY-----';
+    const pemResult = await checkGithubAppPermissions({
+      appIssuer: issuer,
+      privateKeyPem: badPem,
+      now: () => fixedNowMs,
+      warn: (msg) => pemWarnings.push(msg),
+      fetchImpl: async () => {
+        throw new Error('fetch should not be called');
+      },
+    });
+    assert.equal(pemResult.ok, false);
+    assert.equal(pemResult.reason, 'request_failed');
+    assert.equal(pemWarnings.length, 1);
+    assert.equal(JSON.parse(pemWarnings[0]).event, 'github_app_check_failed');
+    assert.equal(pemWarnings[0].includes('not-a-valid-key'), false);
+  }
+});
+
+test('github connector: 403 Resource not accessible by integration distinguishes App permissions vs repo scope while preserving PAT 403 contract', async () => {
+  // 1. Resource not accessible by integration -> detailed guidance with GITHUB_FORBIDDEN
+  {
+    const plugin = createGithubPlugin({
+      pat: MOCK_PAT,
+      allowedAccounts: ['acc_owner_test_1'],
+      fetchImpl: async () => new Response(
+        JSON.stringify({ message: 'Resource not accessible by integration' }),
+        { status: 403, headers: { 'content-type': 'application/json' } },
+      ),
+    });
+    const readFileTool = plugin.tools.find((t) => t.name === 'github_read_file');
+    const ctx = { auth: { account: { id: 'acc_owner_test_1' } } };
+
+    await assert.rejects(
+      () => readFileTool.handler({ owner: 'test-org', repo: 'private-repo', path: 'README.md' }, ctx),
+      (err) => {
+        assert.ok(err instanceof ToolError);
+        assert.equal(err.code, 'GITHUB_FORBIDDEN');
+        assert.match(err.message, /Resource not accessible by integration/);
+        assert.match(err.message, /Contents: Read-only/);
+        assert.match(err.message, /Issues: Read and write/);
+        assert.match(err.message, /Only select repositories/);
+        assert.match(err.message, /All repositories/);
+        return true;
+      },
+    );
+  }
+
+  // 2. OAuth credential receiving non-rate-limit 403 -> also gets detailed guidance
+  {
+    const plugin = createGithubPlugin({
+      fetchImpl: async () => new Response(
+        JSON.stringify({ message: 'Forbidden' }),
+        { status: 403, headers: { 'content-type': 'application/json' } },
+      ),
+    });
+    const readFileTool = plugin.tools.find((t) => t.name === 'github_read_file');
+    const ctx = {
+      auth: {
+        account: { id: 'acc_alice' },
+        github: { kind: 'oauth', token: 'ghu_oauth_token_123456' },
+      },
+    };
+
+    await assert.rejects(
+      () => readFileTool.handler({ owner: 'alice-dev', repo: 'private-repo', path: 'README.md' }, ctx),
+      (err) => {
+        assert.ok(err instanceof ToolError);
+        assert.equal(err.code, 'GITHUB_FORBIDDEN');
+        assert.match(err.message, /Forbidden/);
+        assert.match(err.message, /Contents: Read-only/);
+        assert.match(err.message, /Issues: Read and write/);
+        assert.match(err.message, /Only select repositories/);
+        assert.match(err.message, /All repositories/);
+        return true;
+      },
+    );
+  }
+
+  // 3. Ordinary PAT 403 (not integration message) preserves concise message & GITHUB_FORBIDDEN
+  {
+    const plugin = createGithubPlugin({
+      pat: MOCK_PAT,
+      allowedAccounts: ['acc_owner_test_1'],
+      fetchImpl: async () => new Response(
+        JSON.stringify({ message: 'Must have admin rights to Repository.' }),
+        { status: 403, headers: { 'content-type': 'application/json' } },
+      ),
+    });
+    const readFileTool = plugin.tools.find((t) => t.name === 'github_read_file');
+    const ctx = { auth: { account: { id: 'acc_owner_test_1' } } };
+
+    await assert.rejects(
+      () => readFileTool.handler({ owner: 'test-org', repo: 'private-repo', path: 'README.md' }, ctx),
+      (err) => {
+        assert.ok(err instanceof ToolError);
+        assert.equal(err.code, 'GITHUB_FORBIDDEN');
+        assert.equal(err.message, 'GitHub 拒绝访问（403）：Must have admin rights to Repository.');
+        return true;
+      },
+    );
+  }
+
+  // 4. Rate-limit 403 still throws GITHUB_RATE_LIMITED even for OAuth credentials
+  {
+    const plugin = createGithubPlugin({
+      fetchImpl: async () => new Response(
+        JSON.stringify({ message: 'API rate limit exceeded' }),
+        { status: 403, headers: { 'content-type': 'application/json', 'x-ratelimit-remaining': '0' } },
+      ),
+    });
+    const readFileTool = plugin.tools.find((t) => t.name === 'github_read_file');
+    const ctx = {
+      auth: {
+        account: { id: 'acc_alice' },
+        github: { kind: 'oauth', token: 'ghu_oauth_token_123456' },
+      },
+    };
+
+    await assert.rejects(
+      () => readFileTool.handler({ owner: 'alice-dev', repo: 'private-repo', path: 'README.md' }, ctx),
+      (err) => {
+        assert.ok(err instanceof ToolError);
+        assert.equal(err.code, 'GITHUB_RATE_LIMITED');
+        return true;
+      },
+    );
   }
 });

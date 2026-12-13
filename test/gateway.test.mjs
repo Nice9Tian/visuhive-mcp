@@ -587,3 +587,162 @@ test('server.mjs createApp: validates auth config and refuses GitHub connector w
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('server.mjs createApp: optional GitHub App permission startup check warns on missing permissions without blocking /healthz', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'visuhive-ghapp-test-'));
+  try {
+    const tokenFile = path.join(tmpDir, 'static.secret');
+    const pemFile = path.join(tmpDir, 'github-app.pem');
+    const { privateKey } = crypto.generateKeyPairSync('rsa', { modulusLength: 2048 });
+    const privateKeyPem = privateKey.export({ type: 'pkcs1', format: 'pem' });
+    fs.writeFileSync(tokenFile, `${TEST_STATIC_TOKEN}\n`, 'utf8');
+    fs.writeFileSync(pemFile, `${privateKeyPem}\n`, 'utf8');
+
+    const warnings = [];
+    const logs = [];
+    const seenUrls = [];
+
+    const app = await createApp({
+      env: {
+        MCP_STATIC_TOKEN_FILE: tokenFile,
+        GITHUB_APP_CLIENT_ID: 'Iv23liGatewayTestApp',
+        GITHUB_APP_PRIVATE_KEY_FILE: pemFile,
+      },
+      loadDynamicPlugins: false,
+      fetchImpl: async (url, init) => {
+        seenUrls.push({ url, auth: init?.headers?.authorization });
+        return new Response(
+          JSON.stringify({
+            id: 424242,
+            slug: 'visuhive-mcp-test',
+            permissions: {
+              metadata: 'read',
+              statuses: 'read',
+            },
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      },
+      log: (entry) => logs.push(entry),
+      warn: (msg) => warnings.push(msg),
+    });
+
+    const started = await app.start({ host: '127.0.0.1', port: 0 });
+    try {
+      assert.equal(seenUrls.length, 1);
+      assert.equal(seenUrls[0].url, 'https://api.github.com/app');
+      assert.ok(seenUrls[0].auth?.startsWith('Bearer '));
+      assert.equal(warnings.length, 1);
+      const parsedWarn = JSON.parse(warnings[0]);
+      assert.equal(parsedWarn.level, 'warn');
+      assert.equal(parsedWarn.event, 'github_app_permission_warning');
+      assert.equal(parsedWarn.appSlug, 'visuhive-mcp-test');
+      assert.deepEqual(parsedWarn.missing, ['contents:read', 'issues:write']);
+      assert.equal(warnings[0].includes('PRIVATE KEY'), false);
+
+      // Gateway remains healthy and serves /healthz normally.
+      const health = await fetch(`${started.url}/healthz`);
+      assert.equal(health.status, 200);
+      assert.deepEqual(await health.json(), { ok: true });
+    } finally {
+      await app.close();
+    }
+
+    // When all required permissions are present, emits github_app_permission_ok via log and zero warnings.
+    const okWarnings = [];
+    const okLogs = [];
+    const okApp = await createApp({
+      env: {
+        MCP_STATIC_TOKEN_FILE: tokenFile,
+        GITHUB_APP_CLIENT_ID: 'Iv23liGatewayTestApp',
+        GITHUB_APP_PRIVATE_KEY_FILE: pemFile,
+      },
+      loadDynamicPlugins: false,
+      fetchImpl: async () => new Response(
+        JSON.stringify({
+          id: 424242,
+          slug: 'visuhive-mcp-test',
+          permissions: {
+            metadata: 'read',
+            contents: 'read',
+            issues: 'write',
+          },
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      ),
+      log: (entry) => okLogs.push(entry),
+      warn: (msg) => okWarnings.push(msg),
+    });
+
+    const okStarted = await okApp.start({ host: '127.0.0.1', port: 0 });
+    try {
+      assert.equal(okWarnings.length, 0);
+      assert.equal(okLogs.length, 1);
+      assert.equal(okLogs[0].event, 'github_app_permission_ok');
+      assert.equal(okLogs[0].appSlug, 'visuhive-mcp-test');
+      assert.equal(okLogs[0].appId, 424242);
+
+      const health = await fetch(`${okStarted.url}/healthz`);
+      assert.equal(health.status, 200);
+      assert.deepEqual(await health.json(), { ok: true });
+    } finally {
+      await okApp.close();
+    }
+
+    // Missing/unreadable PEM file warns cleanly without crashing startup or blocking /healthz.
+    const badPemWarnings = [];
+    const badPemApp = await createApp({
+      env: {
+        MCP_STATIC_TOKEN_FILE: tokenFile,
+        GITHUB_APP_ID: '123456',
+        GITHUB_APP_PRIVATE_KEY_FILE: path.join(tmpDir, 'does-not-exist.pem'),
+      },
+      loadDynamicPlugins: false,
+      fetchImpl: async () => {
+        throw new Error('fetch should not be called when PEM file is unreadable');
+      },
+      log: () => {},
+      warn: (msg) => badPemWarnings.push(msg),
+    });
+    const badPemStarted = await badPemApp.start({ host: '127.0.0.1', port: 0 });
+    try {
+      assert.equal(badPemWarnings.length, 1);
+      assert.equal(JSON.parse(badPemWarnings[0]).event, 'github_app_check_failed');
+      const health = await fetch(`${badPemStarted.url}/healthz`);
+      assert.equal(health.status, 200);
+      assert.deepEqual(await health.json(), { ok: true });
+    } finally {
+      await badPemApp.close();
+    }
+
+    // checkGithubApp: false skips startup self-check completely.
+    let skippedFetchCalls = 0;
+    const skippedApp = await createApp({
+      env: {
+        MCP_STATIC_TOKEN_FILE: tokenFile,
+        GITHUB_APP_CLIENT_ID: 'Iv23liGatewayTestApp',
+        GITHUB_APP_PRIVATE_KEY_FILE: pemFile,
+      },
+      loadDynamicPlugins: false,
+      checkGithubApp: false,
+      fetchImpl: async () => {
+        skippedFetchCalls += 1;
+        return new Response('{}', { status: 200 });
+      },
+      log: () => {},
+      warn: () => {
+        throw new Error('warn should not be called when checkGithubApp is false');
+      },
+    });
+    const skippedStarted = await skippedApp.start({ host: '127.0.0.1', port: 0 });
+    try {
+      assert.equal(skippedFetchCalls, 0);
+      const health = await fetch(`${skippedStarted.url}/healthz`);
+      assert.equal(health.status, 200);
+    } finally {
+      await skippedApp.close();
+    }
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

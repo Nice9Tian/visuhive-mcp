@@ -1,8 +1,11 @@
+import crypto from 'node:crypto';
+
 import { ToolError, defineTool } from '../schema.mjs';
 
 const DEFAULT_API_BASE = 'https://api.github.com';
 const DEFAULT_MAX_BYTES = 65536; // 64 KiB
 const DEFAULT_TIMEOUT_MS = 15_000;
+const DEFAULT_APP_CHECK_TIMEOUT_MS = 8_000;
 const REPO_SEGMENT_RE = /^[A-Za-z0-9_.-]+$/;
 
 const IGNORED_TREE_SEGMENTS = new Set([
@@ -122,6 +125,216 @@ function hasIgnoredSegment(entryPath) {
 
 function formatLineNumber(num, width) {
   return `${String(num).padStart(width, ' ')} | `;
+}
+
+function sanitizeAppCheckError(err) {
+  const raw = err instanceof Error ? err.message : String(err ?? 'Unknown error');
+  if (/BEGIN[\s\w-]*PRIVATE KEY/i.test(raw) || /Bearer\s+[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+/i.test(raw)) {
+    return 'GitHub App credential error (details redacted).';
+  }
+  return raw.slice(0, 300);
+}
+
+/**
+ * Checks a GitHub App's configured repository permissions via `GET /app` using a
+ * self-signed RS256 JWT (pure `node:crypto`). Never throws: network, timeout,
+ * credential, or non-200 errors emit a structured warning and return
+ * `{ ok: false, reason: 'request_failed', ... }` so gateway startup is never blocked.
+ */
+export async function checkGithubAppPermissions({
+  appIssuer,
+  privateKeyPem,
+  apiBase = DEFAULT_API_BASE,
+  fetchImpl = fetch,
+  timeoutMs = DEFAULT_APP_CHECK_TIMEOUT_MS,
+  now = Date.now,
+  warn = (msg) => console.warn(msg),
+  log,
+} = {}) {
+  const emitWarn = (payload) => {
+    if (typeof warn === 'function') {
+      warn(JSON.stringify(payload));
+    }
+  };
+  const timestamp = () => new Date(now()).toISOString();
+
+  try {
+    const issuer = typeof appIssuer === 'string' || typeof appIssuer === 'number'
+      ? String(appIssuer).trim()
+      : '';
+    if (!issuer) {
+      const message = 'Missing GitHub App issuer (appIssuer).';
+      emitWarn({
+        t: timestamp(),
+        level: 'warn',
+        event: 'github_app_check_failed',
+        status: null,
+        message,
+      });
+      return { ok: false, reason: 'request_failed', status: null, message };
+    }
+
+    const pem = typeof privateKeyPem === 'string' ? privateKeyPem.trim() : '';
+    if (!pem || !pem.includes('PRIVATE KEY')) {
+      const message = 'Invalid GitHub App private key PEM.';
+      emitWarn({
+        t: timestamp(),
+        level: 'warn',
+        event: 'github_app_check_failed',
+        status: null,
+        message,
+      });
+      return { ok: false, reason: 'request_failed', status: null, message };
+    }
+
+    const nowSec = Math.floor(now() / 1000);
+    const headerB64 = Buffer.from(JSON.stringify({ alg: 'RS256', typ: 'JWT' }), 'utf8').toString('base64url');
+    const payloadB64 = Buffer.from(
+      JSON.stringify({
+        iat: nowSec - 30,
+        exp: nowSec + 120,
+        iss: issuer,
+      }),
+      'utf8',
+    ).toString('base64url');
+    const signingInput = `${headerB64}.${payloadB64}`;
+    const signatureB64 = crypto
+      .sign('RSA-SHA256', Buffer.from(signingInput, 'utf8'), pem)
+      .toString('base64url');
+    const jwt = `${signingInput}.${signatureB64}`;
+
+    const baseUrl = String(apiBase || DEFAULT_API_BASE).replace(/\/+$/, '');
+    const url = `${baseUrl}/app`;
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    let res;
+    try {
+      res = await fetchImpl(url, {
+        method: 'GET',
+        headers: {
+          authorization: `Bearer ${jwt}`,
+          accept: 'application/vnd.github+json',
+          'x-github-api-version': '2022-11-28',
+          'user-agent': 'visuhive-mcp/0.1.0',
+        },
+        signal: controller.signal,
+      });
+    } finally {
+      clearTimeout(timer);
+    }
+
+    const text = await res.text();
+    let json = null;
+    if (text) {
+      try {
+        json = JSON.parse(text);
+      } catch {
+        json = null;
+      }
+    }
+
+    if (!res.ok) {
+      const message = typeof json?.message === 'string' && json.message.trim()
+        ? json.message.trim()
+        : `HTTP ${res.status}`;
+      emitWarn({
+        t: timestamp(),
+        level: 'warn',
+        event: 'github_app_check_failed',
+        status: res.status,
+        message,
+      });
+      return {
+        ok: false,
+        reason: 'request_failed',
+        status: res.status,
+        message,
+      };
+    }
+
+    if (!json || typeof json !== 'object' || Array.isArray(json)) {
+      const message = 'Invalid JSON payload returned from GitHub /app endpoint.';
+      emitWarn({
+        t: timestamp(),
+        level: 'warn',
+        event: 'github_app_check_failed',
+        status: res.status,
+        message,
+      });
+      return {
+        ok: false,
+        reason: 'request_failed',
+        status: res.status,
+        message,
+      };
+    }
+
+    const appSlug = typeof json.slug === 'string' ? json.slug : null;
+    const appId = json.id ?? null;
+    const permissions = json.permissions && typeof json.permissions === 'object' && !Array.isArray(json.permissions)
+      ? json.permissions
+      : {};
+
+    const missing = [];
+    if (permissions.contents !== 'read' && permissions.contents !== 'write') {
+      missing.push('contents:read');
+    }
+    if (permissions.issues !== 'write') {
+      missing.push('issues:write');
+    }
+
+    if (missing.length > 0) {
+      emitWarn({
+        t: timestamp(),
+        level: 'warn',
+        event: 'github_app_permission_warning',
+        appSlug,
+        appId,
+        missing,
+        permissions,
+      });
+      return {
+        ok: false,
+        reason: 'missing_permissions',
+        appSlug,
+        appId,
+        permissions,
+        missing,
+      };
+    }
+
+    if (typeof log === 'function') {
+      log({
+        t: timestamp(),
+        event: 'github_app_permission_ok',
+        appSlug,
+        appId,
+      });
+    }
+
+    return {
+      ok: true,
+      appSlug,
+      appId,
+      permissions,
+      missing: [],
+    };
+  } catch (err) {
+    const message = sanitizeAppCheckError(err);
+    emitWarn({
+      t: timestamp(),
+      level: 'warn',
+      event: 'github_app_check_failed',
+      status: null,
+      message,
+    });
+    return {
+      ok: false,
+      reason: 'request_failed',
+      status: null,
+      message,
+    };
+  }
 }
 
 /**
@@ -277,6 +490,20 @@ export function createGithubPlugin({
           throw new ToolError('GitHub API 触发速率限制，请稍后重试。', {
             code: 'GITHUB_RATE_LIMITED',
           });
+        }
+        if (/resource not accessible by integration/i.test(apiMsg) || cred.kind === 'oauth') {
+          const rawSuffix = apiMsg ? `：${apiMsg}` : '';
+          throw new ToolError(
+            [
+              `GitHub 拒绝访问（403）${rawSuffix}。`,
+              '常见原因（与“仓库是否在授权日期之后创建”无关）：',
+              '1. GitHub App 自身权限未开启或安装页尚未批准权限更新：读取私有仓文件树/源码/提交需开启 Contents: Read-only，读写私有仓 Issue 需开启 Issues: Read and write（公开仓无需 Contents 也能读，因此常表现为“公开仓可读、私有仓 403”）；',
+              '2. 仓库授权范围未覆盖该私有仓：用户安装 GitHub App（或创建 Fine-grained PAT）时若选了 Only select repositories，需手动将该仓加入授权范围；若已选 All repositories，未来新建仓库会自动包含，无需按日期重新授权。',
+            ].join('\n'),
+            {
+              code: 'GITHUB_FORBIDDEN',
+            },
+          );
         }
         throw new ToolError(`GitHub 拒绝访问（403）${apiMsg ? `：${apiMsg}` : '。'}`, {
           code: 'GITHUB_FORBIDDEN',

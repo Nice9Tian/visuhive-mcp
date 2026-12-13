@@ -24,4 +24,7 @@ export {
   createMcpGateway,
 } from './gateway.mjs';
 
-export { createGithubPlugin } from './connectors/github.mjs';
+export {
+  checkGithubAppPermissions,
+  createGithubPlugin,
+} from './connectors/github.mjs';

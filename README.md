@@ -165,6 +165,8 @@ Plugins loaded dynamically by `server.mjs` (via `ASSISTANT_PLUGIN_MODULE` / `STU
 | `GITHUB_PAT_FILE` | *(unset)* | Path to GitHub PAT file (requires `GITHUB_ALLOWED_ACCOUNTS`) |
 | `GITHUB_ALLOWED_ACCOUNTS` | *(unset)* | Comma-separated account IDs allowed to use GitHub tools (e.g. `acc_owner_example`) |
 | `GITHUB_ALLOWED_REPOS` | *(unset)* | Optional comma-separated repo patterns (e.g. `example-org/*,example-user/demo`) |
+| `GITHUB_APP_CLIENT_ID` | *(unset)* | Optional GitHub App Client ID (or fallback `GITHUB_APP_ID`) for startup permission self-check (`GET /app`); requires `GITHUB_APP_PRIVATE_KEY_FILE` |
+| `GITHUB_APP_PRIVATE_KEY_FILE` | *(unset)* | Optional path to GitHub App RSA private key PEM file used with `GITHUB_APP_CLIENT_ID` to verify `Contents: Read-only` and `Issues: Read and write` at startup (non-blocking) |
 | `ASSISTANT_PLUGIN_MODULE` | `./plugins/assistant/index.mjs` | Optional assistant plugin module path (`createAssistantPlugin(env)`) |
 | `STUDIO_PLUGIN_MODULE` | `./plugins/studio/index.mjs` | Optional studio plugin module path (`createStudioPlugin(env)`) |
 
