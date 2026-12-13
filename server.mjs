@@ -4,6 +4,7 @@ import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 import {
+  checkGithubAppPermissions,
   createAccountResolver,
   createCompositeResolver,
   createGithubPlugin,
@@ -30,6 +31,14 @@ function parseCsv(raw) {
     .split(',')
     .map((s) => s.trim())
     .filter(Boolean);
+}
+
+function readGithubAppPrivateKeyFile(filePath) {
+  const pem = fs.readFileSync(filePath, 'utf8').trim();
+  if (!pem || !pem.includes('PRIVATE KEY')) {
+    throw new Error('GITHUB_APP_PRIVATE_KEY_FILE does not contain a valid PEM private key.');
+  }
+  return pem;
 }
 
 async function loadOptionalPlugin({ modulePath, exportName, env, warn }) {
@@ -67,6 +76,7 @@ export async function createApp({
   extraPlugins = [],
   includeBaseTools = true,
   loadDynamicPlugins = true,
+  checkGithubApp = true,
   fetchImpl = fetch,
   rateLimiter,
   rateLimitPerMin,
@@ -198,6 +208,51 @@ export async function createApp({
 
   const server = http.createServer(gateway);
 
+  const githubAppIssuer = String(env.GITHUB_APP_CLIENT_ID || env.GITHUB_APP_ID || '').trim();
+  const githubAppPrivateKeyFile = String(env.GITHUB_APP_PRIVATE_KEY_FILE || '').trim();
+  const effectiveLog = typeof log === 'function' ? log : (entry) => console.log(JSON.stringify(entry));
+  let githubAppChecked = false;
+
+  async function runGithubAppPermissionCheck() {
+    if (checkGithubApp === false || !githubAppIssuer || !githubAppPrivateKeyFile) {
+      return null;
+    }
+
+    let privateKeyPem;
+    try {
+      privateKeyPem = readGithubAppPrivateKeyFile(githubAppPrivateKeyFile);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err ?? 'Unknown error');
+      if (typeof warn === 'function') {
+        warn(
+          JSON.stringify({
+            t: new Date(now()).toISOString(),
+            level: 'warn',
+            event: 'github_app_check_failed',
+            status: null,
+            message,
+          }),
+        );
+      }
+      return {
+        ok: false,
+        reason: 'request_failed',
+        status: null,
+        message,
+      };
+    }
+
+    return checkGithubAppPermissions({
+      appIssuer: githubAppIssuer,
+      privateKeyPem,
+      apiBase: env.GITHUB_API_BASE || undefined,
+      fetchImpl,
+      now,
+      warn,
+      log: effectiveLog,
+    });
+  }
+
   async function start({ host: listenHost = host, port: listenPort = port } = {}) {
     await new Promise((resolve, reject) => {
       server.once('error', reject);
@@ -206,6 +261,11 @@ export async function createApp({
         resolve();
       });
     });
+    let githubAppCheck = null;
+    if (!githubAppChecked) {
+      githubAppChecked = true;
+      githubAppCheck = await runGithubAppPermissionCheck();
+    }
     const addr = server.address();
     const actualHost = typeof addr === 'object' && addr ? addr.address : listenHost;
     const actualPort = typeof addr === 'object' && addr ? addr.port : listenPort;
@@ -213,6 +273,7 @@ export async function createApp({
       host: actualHost,
       port: actualPort,
       url: `http://${actualHost}:${actualPort}`,
+      ...(githubAppCheck ? { githubAppCheck } : {}),
     };
   }
 
