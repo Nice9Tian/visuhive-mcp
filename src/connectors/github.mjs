@@ -7,6 +7,8 @@ const DEFAULT_MAX_BYTES = 65536; // 64 KiB
 const DEFAULT_TIMEOUT_MS = 15_000;
 const DEFAULT_APP_CHECK_TIMEOUT_MS = 8_000;
 const REPO_SEGMENT_RE = /^[A-Za-z0-9_.-]+$/;
+const SEARCH_SCOPE_QUALIFIER_RE = /(?:^|[\s(+!"'])[-+]?(?:repo|org|user)\s*:/i;
+const SEARCH_INVALID_PATH_RE = /[\s\x00-\x1f\x7f"]/;
 
 const IGNORED_TREE_SEGMENTS = new Set([
   'node_modules',
@@ -39,7 +41,27 @@ function normalizeList(input) {
 }
 
 function compileRepoPatterns(allowedRepos) {
-  const rawList = normalizeList(allowedRepos);
+  if (allowedRepos === undefined || allowedRepos === null) {
+    return [];
+  }
+  let rawList;
+  if (allowedRepos instanceof Set || Array.isArray(allowedRepos)) {
+    rawList = [];
+    for (const item of allowedRepos) {
+      if (typeof item !== 'string' || !item.trim()) {
+        throw new Error('Invalid allowedRepos entry: expected non-empty string.');
+      }
+      rawList.push(item.trim());
+    }
+  } else if (typeof allowedRepos === 'string') {
+    rawList = allowedRepos
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean);
+  } else {
+    throw new Error('Invalid allowedRepos: expected array, Set, or comma-separated string.');
+  }
+
   const patterns = [];
   for (const raw of rawList) {
     const lower = raw.toLowerCase();
@@ -350,6 +372,7 @@ export function createGithubPlugin({
   maxReadBytes = DEFAULT_MAX_BYTES,
   maxPatchBytes = DEFAULT_MAX_BYTES,
   timeoutMs = DEFAULT_TIMEOUT_MS,
+  warn = (msg) => console.warn(msg),
 } = {}) {
   const normalizedPat = typeof pat === 'string' ? pat.trim() : '';
   const allowedAccountSet = new Set(normalizeList(allowedAccounts));
@@ -358,15 +381,19 @@ export function createGithubPlugin({
   const effectiveMaxReadBytes = Math.min(Math.max(1024, maxReadBytes), DEFAULT_MAX_BYTES);
   const effectiveMaxPatchBytes = Math.min(Math.max(1024, maxPatchBytes), DEFAULT_MAX_BYTES);
 
-  function resolveGithubAuth(ctx) {
+  function resolveGithubAuth(ctx, { checkOnly = false } = {}) {
     const dyn = ctx?.auth?.github;
     const dynToken = typeof dyn?.token === 'string' ? dyn.token.trim() : '';
     if (dynToken) {
       let dynPatterns = [];
-      try {
-        dynPatterns = compileRepoPatterns(dyn?.allowedRepos);
-      } catch {
-        dynPatterns = [];
+      if (!checkOnly) {
+        try {
+          dynPatterns = compileRepoPatterns(dyn?.allowedRepos);
+        } catch {
+          throw new ToolError('当前账号的 GitHub 仓库白名单配置格式无效，已拒绝访问。', {
+            code: 'GITHUB_INVALID_ALLOWLIST',
+          });
+        }
       }
       return {
         kind: typeof dyn?.kind === 'string' ? dyn.kind : (dynToken.startsWith('ghu_') ? 'oauth' : 'pat'),
@@ -387,7 +414,7 @@ export function createGithubPlugin({
   }
 
   function isVisible(ctx) {
-    return Boolean(resolveGithubAuth(ctx));
+    return Boolean(resolveGithubAuth(ctx, { checkOnly: true }));
   }
 
   function isRepoAllowed(fullName, cred) {
@@ -611,8 +638,22 @@ export function createGithubPlugin({
               if (collected.length >= limit) break;
             }
           }
-        } catch {
+        } catch (err) {
           usedInstallationList = false;
+          if (typeof warn === 'function') {
+            const rawMsg = err instanceof Error ? err.message : 'installations lookup failed';
+            const safeMsg = cred.token && rawMsg.includes(cred.token)
+              ? rawMsg.replaceAll(cred.token, '[REDACTED]')
+              : rawMsg;
+            warn(
+              JSON.stringify({
+                level: 'warn',
+                event: 'github_installations_fallback',
+                code: err?.code ?? null,
+                message: safeMsg,
+              }),
+            );
+          }
         }
       }
 
@@ -917,6 +958,11 @@ export function createGithubPlugin({
       if (!baseQuery) {
         throw new ToolError('搜索关键词 query 不能为空。', { code: 'GITHUB_INVALID_QUERY' });
       }
+      if (SEARCH_SCOPE_QUALIFIER_RE.test(baseQuery)) {
+        throw new ToolError('搜索关键词 query 中不允许包含 repo:/org:/user: 范围限定符，请改用 owner / repo 参数。', {
+          code: 'GITHUB_INVALID_QUERY',
+        });
+      }
       if (args.repo && !args.owner) {
         throw new ToolError('指定 repo 时必须同时提供 owner。', { code: 'GITHUB_INVALID_PARAM' });
       }
@@ -945,8 +991,16 @@ export function createGithubPlugin({
         }
       }
 
-      if (typeof args.path === 'string' && args.path.trim()) {
-        qualifiers.push(`path:${args.path.trim().replace(/^\/+/, '')}`);
+      if (typeof args.path === 'string' && args.path.length > 0) {
+        if (SEARCH_INVALID_PATH_RE.test(args.path)) {
+          throw new ToolError('参数 path 格式无效（不能包含空白或控制字符）。', {
+            code: 'GITHUB_INVALID_PARAM',
+          });
+        }
+        const cleanedPath = args.path.replace(/^\/+/, '');
+        if (cleanedPath) {
+          qualifiers.push(`path:${cleanedPath}`);
+        }
       }
 
       const limit = args.limit ?? 10;
@@ -960,15 +1014,19 @@ export function createGithubPlugin({
       });
 
       const rawItems = Array.isArray(data?.items) ? data.items : [];
-      const items = rawItems
-        .filter((item) => isRepoAllowed(item?.repository?.full_name, cred))
-        .slice(0, limit);
+      const allowedItems = rawItems.filter((item) => isRepoAllowed(item?.repository?.full_name, cred));
+      const items = allowedItems.slice(0, limit);
 
       if (items.length === 0) {
         return `未找到匹配 "${baseQuery}" 的代码结果。`;
       }
 
-      const lines = [`代码搜索结果（显示 ${items.length} 项，总计约 ${data?.total_count ?? items.length} 项）：`];
+      const hasAllowlist = repoPatterns.length > 0 || (cred.userPatterns && cred.userPatterns.length > 0);
+      const droppedByAllowlist = allowedItems.length < rawItems.length;
+      const header = hasAllowlist || droppedByAllowlist
+        ? `代码搜索结果（白名单过滤后显示 ${items.length} 项）：`
+        : `代码搜索结果（显示 ${items.length} 项，总计约 ${data?.total_count ?? items.length} 项）：`;
+      const lines = [header];
       for (const item of items) {
         const repoName = item.repository?.full_name ?? '';
         lines.push(`\n- ${repoName}/${item.path}${item.html_url ? ` (${item.html_url})` : ''}`);

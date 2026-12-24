@@ -33,8 +33,35 @@ function parseCsv(raw) {
     .filter(Boolean);
 }
 
-function readGithubAppPrivateKeyFile(filePath) {
-  const pem = fs.readFileSync(filePath, 'utf8').trim();
+const LOOPBACK_IPV4_RE = /^127\.(?:25[0-5]|2[0-4]\d|1?\d?\d)\.(?:25[0-5]|2[0-4]\d|1?\d?\d)\.(?:25[0-5]|2[0-4]\d|1?\d?\d)$/;
+
+function isLoopbackHostname(hostname) {
+  const h = String(hostname || '').trim().toLowerCase();
+  return h === 'localhost' || h === '127.0.0.1' || h === '::1' || h === '[::1]' || LOOPBACK_IPV4_RE.test(h);
+}
+
+function readGithubAppPrivateKeyFile(filePath, { warn } = {}) {
+  let raw;
+  try {
+    raw = fs.readFileSync(filePath, 'utf8');
+  } catch (err) {
+    throw new Error(`Failed to read GITHUB_APP_PRIVATE_KEY_FILE${err?.code ? ` (${err.code})` : ''}.`);
+  }
+
+  if (process.platform !== 'win32' && typeof warn === 'function') {
+    try {
+      const st = fs.statSync(filePath);
+      if ((st.mode & 0o077) !== 0) {
+        warn(
+          `[visuhive-mcp] Security warning: GITHUB_APP_PRIVATE_KEY_FILE has permissive file mode 0${(st.mode & 0o777).toString(8).padStart(3, '0')}; expected 0600 or 0400.`,
+        );
+      }
+    } catch {
+      // Ignore stat errors after successful read.
+    }
+  }
+
+  const pem = raw.trim();
   if (!pem || !pem.includes('PRIVATE KEY')) {
     throw new Error('GITHUB_APP_PRIVATE_KEY_FILE does not contain a valid PEM private key.');
   }
@@ -80,6 +107,11 @@ export async function createApp({
   fetchImpl = fetch,
   rateLimiter,
   rateLimitPerMin,
+  preAuthRateLimiter,
+  preAuthRateLimitPerMin,
+  globalPreAuthRateLimiter,
+  globalPreAuthRateLimitPerMin,
+  trustProxy,
   maxBodyBytes,
   serverInfo,
   log,
@@ -93,6 +125,15 @@ export async function createApp({
     120,
     'MCP_RATE_LIMIT_PER_MIN',
   );
+  const effectivePreAuthRateLimit = preAuthRateLimitPerMin !== undefined
+    ? preAuthRateLimitPerMin
+    : parsePositiveInt(env.MCP_PREAUTH_RATE_LIMIT_PER_MIN, 300, 'MCP_PREAUTH_RATE_LIMIT_PER_MIN');
+  const effectiveGlobalPreAuthRateLimit = globalPreAuthRateLimitPerMin !== undefined
+    ? globalPreAuthRateLimitPerMin
+    : parsePositiveInt(env.MCP_GLOBAL_PREAUTH_RATE_LIMIT_PER_MIN, 1200, 'MCP_GLOBAL_PREAUTH_RATE_LIMIT_PER_MIN');
+  const effectiveTrustProxy = trustProxy !== undefined
+    ? trustProxy
+    : /^(?:1|true)$/i.test(String(env.MCP_TRUST_PROXY ?? '').trim());
 
   // 1. Resolve authentication strategy (account service and/or local static token).
   let effectiveResolver = resolver ?? null;
@@ -103,8 +144,15 @@ export async function createApp({
     if (env.MCP_INTERNAL_SECRET_FILE) {
       const internalSecret = readSecretFile(env.MCP_INTERNAL_SECRET_FILE, {
         label: 'MCP_INTERNAL_SECRET_FILE',
+        warn,
       });
       const accountOrigin = env.ACCOUNT_ORIGIN || 'http://127.0.0.1:8790';
+      const parsedOrigin = new URL(accountOrigin);
+      if (parsedOrigin.protocol === 'http:' && !isLoopbackHostname(parsedOrigin.hostname) && typeof warn === 'function') {
+        warn(
+          '[visuhive-mcp] Security warning: ACCOUNT_ORIGIN uses plaintext http:// on a non-loopback host; use https:// or a loopback address.',
+        );
+      }
       accountResolver = createAccountResolver({
         accountOrigin,
         internalSecret,
@@ -116,6 +164,7 @@ export async function createApp({
     if (env.MCP_STATIC_TOKEN_FILE) {
       const staticToken = readSecretFile(env.MCP_STATIC_TOKEN_FILE, {
         label: 'MCP_STATIC_TOKEN_FILE',
+        warn,
       });
       staticResolver = createStaticTokenResolver({
         staticToken,
@@ -149,7 +198,7 @@ export async function createApp({
           '[visuhive-mcp] GITHUB_PAT_FILE is configured but GITHUB_ALLOWED_ACCOUNTS is empty; ignoring static PAT file.',
         );
       } else {
-        staticPat = readSecretFile(env.GITHUB_PAT_FILE, { label: 'GITHUB_PAT_FILE' });
+        staticPat = readSecretFile(env.GITHUB_PAT_FILE, { label: 'GITHUB_PAT_FILE', warn });
       }
     }
     const allowedRepos = parseCsv(env.GITHUB_ALLOWED_REPOS);
@@ -161,6 +210,7 @@ export async function createApp({
           allowedRepos,
           apiBase: env.GITHUB_API_BASE || undefined,
           fetchImpl,
+          warn,
         }),
       );
     }
@@ -200,6 +250,11 @@ export async function createApp({
     includeBaseTools,
     rateLimiter,
     rateLimitPerMin: effectiveRateLimit,
+    preAuthRateLimiter,
+    preAuthRateLimitPerMin: effectivePreAuthRateLimit,
+    globalPreAuthRateLimiter,
+    globalPreAuthRateLimitPerMin: effectiveGlobalPreAuthRateLimit,
+    trustProxy: effectiveTrustProxy,
     maxBodyBytes,
     serverInfo,
     log,
@@ -207,6 +262,16 @@ export async function createApp({
   });
 
   const server = http.createServer(gateway);
+  server.keepAliveTimeout = parsePositiveInt(env.MCP_KEEP_ALIVE_TIMEOUT_MS, 5_000, 'MCP_KEEP_ALIVE_TIMEOUT_MS');
+  server.headersTimeout = parsePositiveInt(
+    env.MCP_HEADERS_TIMEOUT_MS,
+    Math.max(15_000, server.keepAliveTimeout + 1_000),
+    'MCP_HEADERS_TIMEOUT_MS',
+  );
+  if (server.headersTimeout <= server.keepAliveTimeout) {
+    server.headersTimeout = server.keepAliveTimeout + 1_000;
+  }
+  server.requestTimeout = parsePositiveInt(env.MCP_REQUEST_TIMEOUT_MS, 60_000, 'MCP_REQUEST_TIMEOUT_MS');
 
   const githubAppIssuer = String(env.GITHUB_APP_CLIENT_ID || env.GITHUB_APP_ID || '').trim();
   const githubAppPrivateKeyFile = String(env.GITHUB_APP_PRIVATE_KEY_FILE || '').trim();
@@ -220,7 +285,7 @@ export async function createApp({
 
     let privateKeyPem;
     try {
-      privateKeyPem = readGithubAppPrivateKeyFile(githubAppPrivateKeyFile);
+      privateKeyPem = readGithubAppPrivateKeyFile(githubAppPrivateKeyFile, { warn });
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err ?? 'Unknown error');
       if (typeof warn === 'function') {

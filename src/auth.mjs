@@ -36,7 +36,7 @@ export function keyHash(secret) {
  * Reads and validates a secret file from disk at startup.
  * Never includes the secret value in thrown error messages.
  */
-export function readSecretFile(filePath, { minBytes = 16, asciiOnly = true, label = 'secret' } = {}) {
+export function readSecretFile(filePath, { minBytes = 16, asciiOnly = true, label = 'secret', warn } = {}) {
   if (typeof filePath !== 'string' || !filePath.trim()) {
     throw new Error(`Missing file path for ${label}.`);
   }
@@ -45,7 +45,20 @@ export function readSecretFile(filePath, { minBytes = 16, asciiOnly = true, labe
   try {
     raw = fs.readFileSync(filePath, 'utf8');
   } catch (err) {
-    throw new Error(`Failed to read ${label} file "${filePath}": ${err.message}`);
+    throw new Error(`Failed to read ${label} file${err?.code ? ` (${err.code})` : ''}.`);
+  }
+
+  if (process.platform !== 'win32' && typeof warn === 'function') {
+    try {
+      const st = fs.statSync(filePath);
+      if ((st.mode & 0o077) !== 0) {
+        warn(
+          `[visuhive-mcp] Security warning: ${label} has permissive file mode 0${(st.mode & 0o777).toString(8).padStart(3, '0')}; expected 0600 or 0400.`,
+        );
+      }
+    } catch {
+      // Ignore stat errors after successful read.
+    }
   }
 
   const trimmed = raw.trim();
@@ -82,6 +95,8 @@ export function createAccountResolver({
   fetchImpl = fetch,
   now = Date.now,
   timeoutMs = 8000,
+  negativeTtlMs = 10_000,
+  maxNegativeEntries = 5000,
 } = {}) {
   if (typeof accountOrigin !== 'string' || !accountOrigin.trim()) {
     throw new Error('createAccountResolver requires a non-empty accountOrigin.');
@@ -93,6 +108,7 @@ export function createAccountResolver({
   const origin = accountOrigin.replace(/\/+$/, '');
   const resolveUrl = `${origin}/api/account/internal/mcp/resolve`;
   const cache = new Map();
+  const negativeCache = new Map();
 
   function pruneCache(currentTime) {
     for (const [hash, entry] of cache.entries()) {
@@ -107,9 +123,24 @@ export function createAccountResolver({
     }
   }
 
+  function pruneNegativeCache(currentTime) {
+    for (const [hash, expireAt] of negativeCache.entries()) {
+      if (expireAt <= currentTime) {
+        negativeCache.delete(hash);
+      }
+    }
+    while (negativeCache.size >= maxNegativeEntries) {
+      const oldestKey = negativeCache.keys().next().value;
+      if (oldestKey === undefined) break;
+      negativeCache.delete(oldestKey);
+    }
+  }
+
   function invalidate(secret) {
     if (typeof secret !== 'string' || !secret) return;
-    cache.delete(keyHash(secret));
+    const hash = keyHash(secret);
+    cache.delete(hash);
+    negativeCache.delete(hash);
   }
 
   async function resolve(secret) {
@@ -125,6 +156,16 @@ export function createAccountResolver({
     }
     if (cached) {
       cache.delete(hash);
+    }
+
+    if (negativeTtlMs > 0) {
+      const negExpireAt = negativeCache.get(hash);
+      if (negExpireAt !== undefined) {
+        if (negExpireAt > currentTime) {
+          throw new AuthError('MCP 密钥无效、已过期或已撤销。');
+        }
+        negativeCache.delete(hash);
+      }
     }
 
     const controller = new AbortController();
@@ -148,6 +189,15 @@ export function createAccountResolver({
     }
 
     if (res.status === 401) {
+      if (negativeTtlMs > 0 && maxNegativeEntries > 0) {
+        const t = now();
+        if (negativeCache.size >= maxNegativeEntries) {
+          pruneNegativeCache(t);
+        }
+        if (negativeCache.size < maxNegativeEntries) {
+          negativeCache.set(hash, t + negativeTtlMs);
+        }
+      }
       throw new AuthError('MCP 密钥无效、已过期或已撤销。');
     }
     if (!res.ok) {
@@ -243,6 +293,9 @@ export function createAccountResolver({
     invalidate,
     get cacheSize() {
       return cache.size;
+    },
+    get negativeCacheSize() {
+      return negativeCache.size;
     },
   };
 }
