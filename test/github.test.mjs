@@ -949,3 +949,350 @@ test('github connector: 403 Resource not accessible by integration distinguishes
     );
   }
 });
+
+test('github connector: github_search_code rejects scope-qualifier injection and invalid path while allowing safe qualifiers', async () => {
+  const seenQueries = [];
+  const plugin = createGithubPlugin({
+    pat: MOCK_PAT,
+    allowedAccounts: ['acc_owner_test_1'],
+    allowedRepos: ['test-org/*'],
+    fetchImpl: async (rawUrl) => {
+      const u = new URL(rawUrl);
+      seenQueries.push(u.searchParams.get('q'));
+      return new Response(
+        JSON.stringify({
+          total_count: 1,
+          items: [
+            {
+              path: 'src/index.mjs',
+              html_url: 'https://github.com/test-org/visu-core/blob/main/src/index.mjs',
+              repository: { full_name: 'test-org/visu-core' },
+              text_matches: [{ fragment: 'export function createApp() {}' }],
+            },
+          ],
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      );
+    },
+  });
+
+  const searchTool = plugin.tools.find((t) => t.name === 'github_search_code');
+  const ctx = { auth: { account: { id: 'acc_owner_test_1' } } };
+
+  const maliciousQueries = [
+    'repo:secret-org/private-repo token',
+    'foo -repo:secret-org/private-repo',
+    '+org:secret-org key',
+    'user:victim password',
+    '(repo:secret-org/private-repo) secret',
+    '"org:secret-org" secret',
+    "'user:victim' secret",
+    'REPO : secret-org/private-repo',
+  ];
+  for (const q of maliciousQueries) {
+    await assert.rejects(
+      () => searchTool.handler({ query: q }, ctx),
+      (err) => {
+        assert.ok(err instanceof ToolError, `Expected ToolError for query: ${q}`);
+        assert.equal(err.code, 'GITHUB_INVALID_QUERY', `Wrong code for query: ${q}`);
+        return true;
+      },
+    );
+  }
+  assert.equal(seenQueries.length, 0, 'Malicious queries must be rejected before calling GitHub API');
+
+  const maliciousPaths = [
+    'src/foo bar',
+    'src/a\tb',
+    'src/a\nb',
+    'src/a\x00b',
+    'src/"repo:evil/repo"',
+    '   ',
+  ];
+  for (const badPath of maliciousPaths) {
+    await assert.rejects(
+      () => searchTool.handler({ query: 'defineTool', path: badPath }, ctx),
+      (err) => {
+        assert.ok(err instanceof ToolError, `Expected ToolError for path: ${JSON.stringify(badPath)}`);
+        assert.equal(err.code, 'GITHUB_INVALID_PARAM', `Wrong code for path: ${JSON.stringify(badPath)}`);
+        return true;
+      },
+    );
+  }
+  assert.equal(seenQueries.length, 0, 'Malicious paths must be rejected before calling GitHub API');
+
+  // Legitimate qualifiers and normal identifiers with colons continue to work.
+  const safeQueries = [
+    'createApp language:javascript',
+    'defineTool extension:mjs',
+    'version filename:package.json',
+    'symbol:createApp',
+    'my_user:1',
+  ];
+  for (const q of safeQueries) {
+    const out = await searchTool.handler({ query: q, path: 'src/connectors' }, ctx);
+    assert.match(out, /test-org\/visu-core\/src\/index\.mjs/);
+  }
+  assert.equal(seenQueries.length, safeQueries.length);
+  assert.ok(seenQueries.every((q) => q.includes('path:src/connectors')));
+});
+
+test('github connector: github_search_code hides upstream total_count oracle when allowlist is active or filters items', async () => {
+  const searchPayload = {
+    total_count: 9999,
+    items: [
+      {
+        path: 'src/allowed.mjs',
+        html_url: 'https://github.com/test-org/visu-core/blob/main/src/allowed.mjs',
+        repository: { full_name: 'test-org/visu-core' },
+        text_matches: [{ fragment: 'const ok = true;' }],
+      },
+      {
+        path: 'secret.mjs',
+        html_url: 'https://github.com/other-org/private/blob/main/secret.mjs',
+        repository: { full_name: 'other-org/private' },
+        text_matches: [{ fragment: 'const secret = true;' }],
+      },
+    ],
+  };
+
+  const mockFetch = async () => new Response(JSON.stringify(searchPayload), {
+    status: 200,
+    headers: { 'content-type': 'application/json' },
+  });
+
+  // 1. Global allowlist active -> omits total_count (9999)
+  {
+    const plugin = createGithubPlugin({
+      pat: MOCK_PAT,
+      allowedAccounts: ['acc_owner_test_1'],
+      allowedRepos: ['test-org/*'],
+      fetchImpl: mockFetch,
+    });
+    const searchTool = plugin.tools.find((t) => t.name === 'github_search_code');
+    const out = await searchTool.handler({ query: 'const' }, { auth: { account: { id: 'acc_owner_test_1' } } });
+    assert.match(out, /代码搜索结果（白名单过滤后显示 1 项）：/);
+    assert.equal(out.includes('9999'), false, 'total_count must not be leaked when global allowlist is active');
+    assert.equal(out.includes('other-org/private'), false);
+  }
+
+  // 2. Per-account allowlist active -> omits total_count (9999)
+  {
+    const plugin = createGithubPlugin({ fetchImpl: mockFetch });
+    const searchTool = plugin.tools.find((t) => t.name === 'github_search_code');
+    const out = await searchTool.handler(
+      { query: 'const' },
+      {
+        auth: {
+          account: { id: 'acc_alice' },
+          github: { kind: 'pat', token: MOCK_PAT, allowedRepos: ['test-org/*'] },
+        },
+      },
+    );
+    assert.match(out, /代码搜索结果（白名单过滤后显示 1 项）：/);
+    assert.equal(out.includes('9999'), false, 'total_count must not be leaked when per-account allowlist is active');
+  }
+
+  // 3. No allowlist configured -> displays total_count as before
+  {
+    const plugin = createGithubPlugin({
+      pat: MOCK_PAT,
+      allowedAccounts: ['acc_owner_test_1'],
+      fetchImpl: mockFetch,
+    });
+    const searchTool = plugin.tools.find((t) => t.name === 'github_search_code');
+    const out = await searchTool.handler({ query: 'const' }, { auth: { account: { id: 'acc_owner_test_1' } } });
+    assert.match(out, /代码搜索结果（显示 2 项，总计约 9999 项）：/);
+  }
+});
+
+test('github connector: malformed per-account allowedRepos fails closed without falling back to static PAT or crashing tools/list', async () => {
+  let upstreamCalls = 0;
+  const fetchImpl = async (rawUrl) => {
+    upstreamCalls += 1;
+    const u = new URL(rawUrl);
+    if (u.pathname === '/user/repos') {
+      return new Response(
+        JSON.stringify([
+          { full_name: 'test-org/allowed', private: false, default_branch: 'main' },
+          { full_name: 'other-org/blocked', private: true, default_branch: 'main' },
+        ]),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      );
+    }
+    return new Response(JSON.stringify({ message: 'Not Found' }), { status: 404 });
+  };
+
+  // Static PAT + global allowedRepos configured alongside per-account dynamic auth
+  const plugin = createGithubPlugin({
+    pat: MOCK_PAT,
+    allowedAccounts: ['acc_alice'],
+    allowedRepos: ['test-org/*'],
+    fetchImpl,
+  });
+
+  // 1. Empty [] or undefined per-account allowedRepos defers to global allowedRepos cleanly
+  const listTool = plugin.tools.find((t) => t.name === 'github_list_repos');
+  for (const allowedRepos of [[], undefined]) {
+    const out = await listTool.handler(
+      {},
+      {
+        auth: {
+          account: { id: 'acc_alice' },
+          github: { kind: 'pat', token: MOCK_PAT, allowedRepos },
+        },
+      },
+    );
+    assert.match(out, /test-org\/allowed/);
+    assert.equal(out.includes('other-org/blocked'), false);
+  }
+
+  // 2. Malformed per-account allowedRepos fails closed across all tools (zero upstream calls, no static PAT fallback)
+  upstreamCalls = 0;
+  const badCtx = {
+    auth: {
+      account: { id: 'acc_alice' },
+      github: {
+        kind: 'pat',
+        token: MOCK_PAT,
+        allowedRepos: ['bad-pattern-no-slash'],
+      },
+    },
+  };
+
+  const readTool = plugin.tools.find((t) => t.name === 'github_read_file');
+  const searchTool = plugin.tools.find((t) => t.name === 'github_search_code');
+
+  for (const call of [
+    () => listTool.handler({}, badCtx),
+    () => readTool.handler({ owner: 'test-org', repo: 'allowed', path: 'README.md' }, badCtx),
+    () => searchTool.handler({ query: 'hello' }, badCtx),
+  ]) {
+    await assert.rejects(call, (err) => {
+      assert.ok(err instanceof ToolError);
+      assert.equal(err.code, 'GITHUB_INVALID_ALLOWLIST');
+      return true;
+    });
+  }
+  // Also fail closed on non-array/non-string/non-Set types and non-string/whitespace array entries
+  for (const badAllowedRepos of [{ bad: true }, 123, [123], ['   ']]) {
+    await assert.rejects(
+      () => listTool.handler(
+        {},
+        {
+          auth: {
+            account: { id: 'acc_alice' },
+            github: { kind: 'pat', token: MOCK_PAT, allowedRepos: badAllowedRepos },
+          },
+        },
+      ),
+      (err) => {
+        assert.ok(err instanceof ToolError);
+        assert.equal(err.code, 'GITHUB_INVALID_ALLOWLIST');
+        return true;
+      },
+    );
+  }
+  assert.equal(upstreamCalls, 0, 'Malformed per-account allowedRepos must make zero upstream requests');
+
+  // 3. Through full MCP gateway: initialize & tools/list still return HTTP 200 (never 500), tools/call returns isError: true
+  const resolver = {
+    async resolve(token) {
+      if (token === 'mcpk_bad_allowlist_token_123456') {
+        return {
+          mode: 'account',
+          account: { id: 'acc_alice', name: 'Alice' },
+          github: badCtx.auth.github,
+          keyId: 'k_bad',
+          keyName: 'bad-key',
+          accessToken: 'at_1',
+          dataKey: null,
+          reauth: async () => { throw new Error('unused'); },
+        };
+      }
+      throw Object.assign(new Error('Unauthorized'), { isAuthError: true });
+    },
+  };
+
+  const gateway = createMcpGateway({ resolver, plugins: [plugin], log: () => {} });
+  const server = http.createServer(gateway);
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const baseUrl = `http://127.0.0.1:${server.address().port}`;
+
+  try {
+    const initRes = await rpcCall(baseUrl, 'mcpk_bad_allowlist_token_123456', 'initialize', {
+      protocolVersion: '2025-06-18',
+    });
+    assert.equal(initRes.error, undefined);
+    assert.ok(initRes.result.serverInfo);
+
+    const listRes = await rpcCall(baseUrl, 'mcpk_bad_allowlist_token_123456', 'tools/list');
+    assert.equal(listRes.error, undefined);
+    assert.ok(listRes.result.tools.some((t) => t.name === 'visuhive_gateway_info'));
+
+    const callRes = await rpcCall(baseUrl, 'mcpk_bad_allowlist_token_123456', 'tools/call', {
+      name: 'github_list_repos',
+      arguments: {},
+    });
+    assert.equal(callRes.error, undefined);
+    assert.equal(callRes.result.isError, true);
+    assert.match(callRes.result.content[0].text, /白名单配置格式无效/);
+    assert.equal(upstreamCalls, 0);
+  } finally {
+    await new Promise((resolve, reject) => server.close((err) => (err ? reject(err) : resolve())));
+  }
+});
+
+test('github connector: github_list_repos emits sanitized warning without token leak when /user/installations falls back to /user/repos', async () => {
+  const secretOAuthToken = 'ghu_0000000000000000';
+  const warnings = [];
+  const seenPaths = [];
+
+  const plugin = createGithubPlugin({
+    warn: (msg) => warnings.push(msg),
+    fetchImpl: async (rawUrl) => {
+      const u = new URL(rawUrl);
+      seenPaths.push(u.pathname);
+      if (u.pathname === '/user/installations') {
+        return new Response(JSON.stringify({ message: 'Forbidden by app scope' }), {
+          status: 403,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      if (u.pathname === '/user/repos') {
+        return new Response(
+          JSON.stringify([
+            {
+              full_name: 'alice-dev/fallback-repo',
+              private: false,
+              default_branch: 'main',
+              updated_at: '2026-12-20T00:00:00Z',
+            },
+          ]),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      }
+      return new Response(JSON.stringify({ message: 'Not Found' }), { status: 404 });
+    },
+  });
+
+  const listTool = plugin.tools.find((t) => t.name === 'github_list_repos');
+  const out = await listTool.handler(
+    {},
+    {
+      auth: {
+        account: { id: 'acc_alice' },
+        github: { kind: 'oauth', token: secretOAuthToken, allowedRepos: [] },
+      },
+    },
+  );
+
+  assert.match(out, /alice-dev\/fallback-repo/);
+  assert.deepEqual(seenPaths, ['/user/installations', '/user/repos']);
+  assert.equal(warnings.length, 1);
+  const parsed = JSON.parse(warnings[0]);
+  assert.equal(parsed.level, 'warn');
+  assert.equal(parsed.event, 'github_installations_fallback');
+  assert.equal(parsed.code, 'GITHUB_FORBIDDEN');
+  assert.equal(warnings[0].includes(secretOAuthToken), false, 'Warning must never leak raw GitHub token');
+});

@@ -1,6 +1,13 @@
 {
   "name": "visuhive-mcp",
   "version": "0.1.0",
+  "description": "Unified Streamable HTTP MCP gateway, two-phase batch write engine, and shared connectors for VisuHive",
+  "license": "MIT",
+  "author": "Nice9Tian",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Nice9Tian/visuhive-mcp.git"
+  },
   "private": false,
   "type": "module",
   "engines": {

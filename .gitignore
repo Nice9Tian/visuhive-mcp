@@ -2,4 +2,11 @@ node_modules/
 *.secret
 *.pat
 .env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.log
+plugins/
 .DS_Store

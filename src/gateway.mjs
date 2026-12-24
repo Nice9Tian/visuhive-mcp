@@ -4,7 +4,10 @@ import { createBatchWriteEngine } from './batch.mjs';
 
 const DEFAULT_PROTOCOL_VERSION = '2025-06-18';
 const DEFAULT_MAX_BODY_BYTES = 1024 * 1024; // 1 MiB
+const DEFAULT_PREAUTH_RATE_LIMIT_PER_MIN = 300;
+const DEFAULT_GLOBAL_PREAUTH_RATE_LIMIT_PER_MIN = 1200;
 const TOKEN_FORMAT_RE = /^[A-Za-z0-9_-]{16,256}$/;
+const BEARER_HEADER_RE = /^\s*Bearer\s+(\S+)\s*$/i;
 const VALID_NAMESPACES = new Set(['core', 'github', 'assistant', 'studio']);
 
 const ROUTE_NAMESPACES = Object.freeze({
@@ -88,9 +91,39 @@ function sendJson(res, status, payload, extraHeaders = {}) {
   res.writeHead(status, {
     'content-type': 'application/json; charset=utf-8',
     'cache-control': 'no-store',
+    'x-content-type-options': 'nosniff',
     ...extraHeaders,
   });
   res.end(body);
+}
+
+function isLoopbackAddress(addr) {
+  if (typeof addr !== 'string' || !addr) return false;
+  const normalized = addr.trim().toLowerCase();
+  if (normalized === '127.0.0.1' || normalized === '::1' || normalized === '::ffff:127.0.0.1') {
+    return true;
+  }
+  return normalized.startsWith('127.') || normalized.startsWith('::ffff:127.');
+}
+
+function extractClientIp(req, trustProxy) {
+  const remoteAddr = req.socket?.remoteAddress || 'unknown';
+  const allowProxyHeaders = trustProxy === 'any' || (trustProxy === true && isLoopbackAddress(remoteAddr));
+  if (allowProxyHeaders) {
+    const xff = req.headers?.['x-forwarded-for'];
+    if (typeof xff === 'string' && xff.trim()) {
+      const first = xff
+        .split(',')
+        .map((s) => s.trim())
+        .find(Boolean);
+      if (first) return first;
+    }
+    const realIp = req.headers?.['x-real-ip'];
+    if (typeof realIp === 'string' && realIp.trim()) {
+      return realIp.trim();
+    }
+  }
+  return remoteAddr;
 }
 
 function jsonRpcError(id, code, message, data) {
@@ -147,9 +180,9 @@ function parseRequestTarget(req) {
   const trimmed = pathname.length > 1 && pathname.endsWith('/') ? pathname.slice(0, -1) : pathname;
   const parts = trimmed === '/' ? [] : trimmed.slice(1).split('/');
 
-  // POST /?token=<token>
+  // POST / or POST /?token=<token>
   if (parts.length === 0) {
-    return { kind: 'mcp', route: 'all', token: queryToken };
+    return { kind: 'mcp', route: 'all', pathToken: null, queryToken };
   }
 
   if (parts.length === 1) {
@@ -157,10 +190,10 @@ function parseRequestTarget(req) {
     if (seg === null) return { kind: 'not_found' };
 
     if (seg === 'assistant') {
-      return { kind: 'mcp', route: 'assistant', token: queryToken };
+      return { kind: 'mcp', route: 'assistant', pathToken: null, queryToken };
     }
     if (seg === 'studio') {
-      return { kind: 'mcp', route: 'studio', token: queryToken };
+      return { kind: 'mcp', route: 'studio', pathToken: null, queryToken };
     }
 
     // Explicit non-MCP static files / dotfiles (e.g. /favicon.ico, /robots.txt, /.env)
@@ -174,7 +207,7 @@ function parseRequestTarget(req) {
     }
 
     // POST /<token> (or GET /<token-like> -> 405)
-    return { kind: 'mcp', route: 'all', token: seg };
+    return { kind: 'mcp', route: 'all', pathToken: seg, queryToken };
   }
 
   if (parts.length === 2) {
@@ -183,15 +216,65 @@ function parseRequestTarget(req) {
     if (token === null) return { kind: 'not_found' };
 
     if (prefix === 'assistant') {
-      return { kind: 'mcp', route: 'assistant', token };
+      return { kind: 'mcp', route: 'assistant', pathToken: token, queryToken };
     }
     if (prefix === 'studio') {
-      return { kind: 'mcp', route: 'studio', token };
+      return { kind: 'mcp', route: 'studio', pathToken: token, queryToken };
     }
     return { kind: 'not_found' };
   }
 
   return { kind: 'not_found' };
+}
+
+function resolveRequestToken(req, target) {
+  const rawAuth = req.headers?.authorization;
+  const pathToken = typeof target.pathToken === 'string' && target.pathToken.length > 0 ? target.pathToken : null;
+  const queryToken = typeof target.queryToken === 'string' && target.queryToken.length > 0 ? target.queryToken : null;
+
+  if (rawAuth !== undefined) {
+    if (typeof rawAuth !== 'string') {
+      return {
+        ok: false,
+        error: 'invalid_token_format',
+        message: '请求头 Authorization 格式无效，请使用 Bearer <token>。',
+      };
+    }
+    const match = BEARER_HEADER_RE.exec(rawAuth);
+    if (!match) {
+      return {
+        ok: false,
+        error: 'invalid_token_format',
+        message: '请求头 Authorization 格式无效，请使用 Bearer <token>。',
+      };
+    }
+    const headerToken = match[1];
+    if ((pathToken !== null && headerToken !== pathToken) || (queryToken !== null && headerToken !== queryToken)) {
+      return {
+        ok: false,
+        error: 'conflicting_tokens',
+        message: '请求头 Authorization 与 URL 中的 MCP 密钥不一致。',
+      };
+    }
+    if (!TOKEN_FORMAT_RE.test(headerToken)) {
+      return {
+        ok: false,
+        error: 'invalid_token_format',
+        message: '未提供有效格式的 MCP 密钥。',
+      };
+    }
+    return { ok: true, token: headerToken };
+  }
+
+  const urlToken = pathToken ?? queryToken;
+  if (typeof urlToken !== 'string' || !TOKEN_FORMAT_RE.test(urlToken)) {
+    return {
+      ok: false,
+      error: 'invalid_token_format',
+      message: '未提供有效格式的 MCP 密钥。',
+    };
+  }
+  return { ok: true, token: urlToken };
 }
 
 class PayloadTooLargeError extends Error {
@@ -280,6 +363,11 @@ export function createMcpGateway({
   includeBaseTools = true,
   rateLimiter,
   rateLimitPerMin = 120,
+  preAuthRateLimiter,
+  preAuthRateLimitPerMin = DEFAULT_PREAUTH_RATE_LIMIT_PER_MIN,
+  globalPreAuthRateLimiter,
+  globalPreAuthRateLimitPerMin = DEFAULT_GLOBAL_PREAUTH_RATE_LIMIT_PER_MIN,
+  trustProxy = false,
   maxBodyBytes = DEFAULT_MAX_BODY_BYTES,
   serverInfo = { name: 'visuhive-mcp', version: '0.1.0' },
   log = defaultLog,
@@ -290,6 +378,16 @@ export function createMcpGateway({
   }
 
   const effectiveRateLimiter = rateLimiter ?? createRateLimiter({ limitPerMin: rateLimitPerMin, now });
+  const effectivePreAuthLimiter = preAuthRateLimiter !== undefined
+    ? preAuthRateLimiter
+    : (preAuthRateLimitPerMin === null || preAuthRateLimitPerMin === 0
+      ? null
+      : createRateLimiter({ limitPerMin: preAuthRateLimitPerMin, now }));
+  const effectiveGlobalPreAuthLimiter = globalPreAuthRateLimiter !== undefined
+    ? globalPreAuthRateLimiter
+    : (globalPreAuthRateLimitPerMin === null || globalPreAuthRateLimitPerMin === 0
+      ? null
+      : createRateLimiter({ limitPerMin: globalPreAuthRateLimitPerMin, now }));
 
   const normalizedPlugins = [];
   if (includeBaseTools) {
@@ -484,13 +582,45 @@ export function createMcpGateway({
         return;
       }
 
-      const token = target.token;
-      if (typeof token !== 'string' || !TOKEN_FORMAT_RE.test(token)) {
+      if (effectivePreAuthLimiter) {
+        const clientIp = extractClientIp(req, trustProxy);
+        const ipRl = effectivePreAuthLimiter.check(clientIp);
+        if (!ipRl.allowed) {
+          status = 429;
+          telemetry.error = 'preauth_rate_limited';
+          sendJson(
+            res,
+            429,
+            jsonRpcError(null, -32029, '请求过于频繁，请稍后重试。'),
+            { 'retry-after': String(ipRl.retryAfterSec) },
+          );
+          return;
+        }
+      }
+
+      if (effectiveGlobalPreAuthLimiter) {
+        const globalRl = effectiveGlobalPreAuthLimiter.check('global');
+        if (!globalRl.allowed) {
+          status = 429;
+          telemetry.error = 'preauth_rate_limited';
+          sendJson(
+            res,
+            429,
+            jsonRpcError(null, -32029, '请求过于频繁，请稍后重试。'),
+            { 'retry-after': String(globalRl.retryAfterSec) },
+          );
+          return;
+        }
+      }
+
+      const tokenResult = resolveRequestToken(req, target);
+      if (!tokenResult.ok) {
         status = 401;
-        telemetry.error = 'invalid_token_format';
-        sendJson(res, 401, jsonRpcError(null, -32001, '未提供有效格式的 MCP 密钥。'));
+        telemetry.error = tokenResult.error;
+        sendJson(res, 401, jsonRpcError(null, -32001, tokenResult.message));
         return;
       }
+      const token = tokenResult.token;
 
       const tokenDigest = keyHash(token);
       const rl = effectiveRateLimiter.check(tokenDigest);
@@ -601,7 +731,10 @@ export function createMcpGateway({
 
       if (responses.length === 0) {
         status = 202;
-        res.writeHead(202, { 'cache-control': 'no-store' });
+        res.writeHead(202, {
+          'cache-control': 'no-store',
+          'x-content-type-options': 'nosniff',
+        });
         res.end();
         return;
       }
