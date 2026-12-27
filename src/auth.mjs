@@ -88,6 +88,7 @@ function parseExpiresAtMs(raw) {
 /**
  * Resolves `mcpk_...` account secrets via the VisuHive internal account service endpoint,
  * with bounded SHA-256-keyed caching until `accessExpiresAt - 20_000`.
+ * Exposes `auth.keyTier` (`'external' | 'internal'`, defaulting fail-closed to `'external'`).
  */
 export function createAccountResolver({
   accountOrigin,
@@ -254,6 +255,8 @@ export function createAccountResolver({
         }
       : null;
 
+    const keyTier = payload?.keyTier === 'internal' ? 'internal' : 'external';
+
     const auth = {
       mode: 'account',
       account: {
@@ -265,6 +268,7 @@ export function createAccountResolver({
       github,
       keyId: String(payload.keyId ?? ''),
       keyName: String(payload.keyName ?? ''),
+      keyTier,
       accessToken,
       accessExpiresAt,
       dataKey: {
@@ -303,16 +307,19 @@ export function createAccountResolver({
 /**
  * Resolves a local static secret token (`sec_...`) using constant-time comparison
  * (`crypto.timingSafeEqual`) without leaking token length via early return.
+ * Exposes `auth.keyTier` (`'external' | 'internal'`, defaulting fail-closed to `'external'`).
  */
 export function createStaticTokenResolver({
   staticToken,
   accountId = 'local_static',
   accountName = 'Local Static Token',
+  keyTier = 'external',
 } = {}) {
   if (typeof staticToken !== 'string' || !staticToken.trim()) {
     throw new Error('createStaticTokenResolver requires a non-empty staticToken.');
   }
 
+  const normalizedTier = keyTier === 'internal' ? 'internal' : 'external';
   const expectedBuf = Buffer.from(staticToken, 'utf8');
 
   async function resolve(secret) {
@@ -340,6 +347,7 @@ export function createStaticTokenResolver({
       },
       keyId: 'static',
       keyName: 'static',
+      keyTier: normalizedTier,
       accessToken: null,
       dataKey: null,
       reauth: async () => {

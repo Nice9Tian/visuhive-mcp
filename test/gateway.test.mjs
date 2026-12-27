@@ -233,6 +233,7 @@ test('auth: AccountResolver caches mcpk_ tokens, handles 401/500, StaticTokenRes
   const staticAuth = await composite.resolve(TEST_STATIC_TOKEN);
   assert.equal(staticAuth.mode, 'static');
   assert.equal(staticAuth.account.id, 'acc_static_test_1');
+  assert.equal(staticAuth.keyTier, 'external');
 
   // Wrong static tokens (same length & different length) -> AuthError.
   await assert.rejects(() => composite.resolve('sec_wrong_short'), AuthError);
@@ -250,6 +251,146 @@ test('auth: AccountResolver caches mcpk_ tokens, handles 401/500, StaticTokenRes
     assert.throws(() => readSecretFile(shortPath, { label: 'short' }), /at least 16 bytes/);
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('auth: keyTier parsing, fail-closed normalization, caching, reauth refresh, StaticTokenResolver, and ctx.auth propagation', async () => {
+  const fakeNow = 1_700_000_000_000;
+  let upstreamCalls = 0;
+  let internalTokenTier = 'internal';
+
+  const tierByToken = new Map([
+    ['mcpk_tier_external_000001', 'external'],
+    ['mcpk_tier_missing_0000001', undefined],
+    ['mcpk_tier_unknown_0000001', 'admin'],
+    ['mcpk_tier_upper_000000001', 'INTERNAL'],
+    ['mcpk_tier_null_0000000001', null],
+    ['mcpk_tier_number_00000001', 1],
+    ['mcpk_tier_empty_000000001', ''],
+  ]);
+
+  const accountResolver = createAccountResolver({
+    accountOrigin: 'http://127.0.0.1:8790',
+    internalSecret: TEST_INTERNAL_SECRET,
+    now: () => fakeNow,
+    fetchImpl: async (_url, init) => {
+      upstreamCalls += 1;
+      const { secret } = JSON.parse(init.body);
+      const body = {
+        account: { id: 'acc_tier_test_1', name: 'Tier Test' },
+        keyId: `key_${secret.slice(-6)}`,
+        keyName: 'Tier Key',
+        accessToken: 'at_tier_test',
+        accessExpiresAt: fakeNow + 120_000,
+        dataKey: { keyId: 'dk_tier_1', key: TEST_DATA_KEY_B64 },
+      };
+      if (secret === 'mcpk_tier_internal_000001') {
+        body.keyTier = internalTokenTier;
+      } else if (tierByToken.has(secret)) {
+        const tierValue = tierByToken.get(secret);
+        if (tierValue !== undefined) {
+          body.keyTier = tierValue;
+        }
+      } else {
+        return new Response(JSON.stringify({ error: 'unauthorized' }), { status: 401 });
+      }
+      return new Response(JSON.stringify(body), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    },
+  });
+
+  // 1. Upstream keyTier: 'internal' -> auth.keyTier === 'internal' and cache hit stays consistent.
+  const internalAuth1 = await accountResolver.resolve('mcpk_tier_internal_000001');
+  assert.equal(internalAuth1.keyTier, 'internal');
+  assert.equal(upstreamCalls, 1);
+
+  const internalAuth2 = await accountResolver.resolve('mcpk_tier_internal_000001');
+  assert.equal(internalAuth2.keyTier, 'internal');
+  assert.equal(upstreamCalls, 1, 'Second resolve within TTL must be served from cache');
+
+  // reauth() picks up tier changes from upstream.
+  internalTokenTier = 'external';
+  const downgradedAuth = await internalAuth2.reauth();
+  assert.equal(downgradedAuth.keyTier, 'external');
+  assert.equal(upstreamCalls, 2);
+
+  // Restore internal tier and invalidate to verify re-upgrade.
+  internalTokenTier = 'internal';
+  accountResolver.invalidate('mcpk_tier_internal_000001');
+  const upgradedAuth = await accountResolver.resolve('mcpk_tier_internal_000001');
+  assert.equal(upgradedAuth.keyTier, 'internal');
+  assert.equal(upstreamCalls, 3);
+
+  // 2. Upstream 'external', omitted, or unknown/non-matching values all fail-closed to 'external'.
+  for (const token of tierByToken.keys()) {
+    const auth = await accountResolver.resolve(token);
+    assert.equal(auth.keyTier, 'external', `Expected fail-closed 'external' for ${token}`);
+  }
+
+  // 3. createStaticTokenResolver defaults to 'external', supports 'internal', fail-closed on unknown values.
+  const defaultStatic = createStaticTokenResolver({ staticToken: TEST_STATIC_TOKEN });
+  assert.equal((await defaultStatic.resolve(TEST_STATIC_TOKEN)).keyTier, 'external');
+
+  const internalStatic = createStaticTokenResolver({
+    staticToken: TEST_STATIC_TOKEN,
+    keyTier: 'internal',
+  });
+  assert.equal((await internalStatic.resolve(TEST_STATIC_TOKEN)).keyTier, 'internal');
+
+  const externalStatic = createStaticTokenResolver({
+    staticToken: TEST_STATIC_TOKEN,
+    keyTier: 'external',
+  });
+  assert.equal((await externalStatic.resolve(TEST_STATIC_TOKEN)).keyTier, 'external');
+
+  for (const badTier of ['admin', 'INTERNAL', null, 123, true, '']) {
+    const fallbackStatic = createStaticTokenResolver({
+      staticToken: TEST_STATIC_TOKEN,
+      keyTier: badTier,
+    });
+    assert.equal(
+      (await fallbackStatic.resolve(TEST_STATIC_TOKEN)).keyTier,
+      'external',
+      `Expected fail-closed 'external' for static keyTier=${String(badTier)}`,
+    );
+  }
+
+  // 4. Gateway propagates ctx.auth.keyTier to plugin tools.
+  const tierProbeTool = defineTool({
+    name: 'assistant_probe_tier',
+    description: 'Returns ctx.auth.keyTier.',
+    mode: 'read',
+    inputSchema: { type: 'object', properties: {} },
+    async handler(_args, ctx) {
+      return `tier:${ctx.auth.keyTier}`;
+    },
+  });
+
+  const srv = await startGatewayServer({
+    resolver: accountResolver,
+    plugins: [{ namespace: 'assistant', tools: [tierProbeTool] }],
+    log: () => {},
+  });
+  try {
+    const internalRes = await postJson(
+      `${srv.baseUrl}/assistant`,
+      { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'assistant_probe_tier', arguments: {} } },
+      { authorization: 'Bearer mcpk_tier_internal_000001' },
+    );
+    assert.equal(internalRes.status, 200);
+    assert.equal(internalRes.json.result.content[0].text, 'tier:internal');
+
+    const externalRes = await postJson(
+      `${srv.baseUrl}/assistant`,
+      { jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'assistant_probe_tier', arguments: {} } },
+      { authorization: 'Bearer mcpk_tier_missing_0000001' },
+    );
+    assert.equal(externalRes.status, 200);
+    assert.equal(externalRes.json.result.content[0].text, 'tier:external');
+  } finally {
+    await srv.close();
   }
 });
 
